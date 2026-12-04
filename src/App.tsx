@@ -3,6 +3,62 @@ import Dexie, { type Table } from 'dexie';
 
 // --- 1. Types & Interfaces ---
 export type Gender = 'Male' | 'Female';
+export type ChatStyleId = 'casual' | 'romance' | 'story' | 'dark';
+export type BuiltinSettingPresetId =
+  | 'contemporary'
+  | 'paranormal'
+  | 'fantasy'
+  | 'sci-fi'
+  | 'victorian'
+  | 'cyberpunk'
+  | 'post-apo';
+
+export interface SettingPreset {
+  id: string;
+  name: string;
+  description: string;
+  isCustom?: boolean;
+}
+
+export interface StyleConfig {
+  model: string;
+  prompt: string;
+}
+
+export type StyleConfigs = Record<ChatStyleId, StyleConfig>;
+
+export interface PromptContentPart {
+  type: 'text';
+  text: string;
+  cache_control?: { type: 'ephemeral' };
+}
+
+export type ChatApiContent = string | PromptContentPart[];
+
+interface OpenRouterChoiceMessage {
+  content?: string | null;
+  reasoning?: string | null;
+  delta?: {
+    content?: string | null;
+  };
+}
+
+interface OpenRouterChoice {
+  message?: OpenRouterChoiceMessage;
+  delta?: {
+    content?: string | null;
+  };
+  finish_reason?: string | null;
+}
+
+interface OpenRouterErrorPayload {
+  message?: string;
+}
+
+interface OpenRouterChatCompletionResponse {
+  choices?: OpenRouterChoice[];
+  error?: OpenRouterErrorPayload;
+}
 
 export interface CharacterProfile {
   id?: number;
@@ -11,8 +67,12 @@ export interface CharacterProfile {
   personality: string;
   appearance: string;
   setting: string;
+  settingPresetId?: string;
   history?: string;
+  memories?: [string, string, string];
   greeting: string;
+  chatStyle?: ChatStyleId;
+  personaId?: number;
   journal?: string;
   journalLastMessageId?: number;
   journalUpdatedAt?: number;
@@ -20,10 +80,13 @@ export interface CharacterProfile {
 }
 
 export interface UserPersona {
+  id?: number;
   name: string;
   gender: Gender;
   personality: string;
   appearance: string;
+  isDefault: boolean;
+  createdAt: number;
 }
 
 export interface ChatMessage {
@@ -42,11 +105,12 @@ export interface CustomModel {
   createdAt: number;
 }
 
-// --- 2. IndexedDB Setup via Dexie (v7) ---
+// --- 2. IndexedDB Setup via Dexie (v11) ---
 class DarkChatDatabase extends Dexie {
   characters!: Table<CharacterProfile>;
   messages!: Table<ChatMessage>;
   customModels!: Table<CustomModel>;
+  personas!: Table<UserPersona>;
 
   constructor() {
     super('DarkChatDatabase');
@@ -118,6 +182,118 @@ class DarkChatDatabase extends Dexie {
             if (typeof char.history !== 'string') char.history = '';
           });
       });
+
+    this.version(8)
+      .stores({
+        characters: '++id, name, createdAt',
+        messages: '++id, characterId, role, type, timestamp',
+        customModels: '++id, &slug, createdAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('characters')
+          .toCollection()
+          .modify((char: any) => {
+            if (!char.chatStyle) char.chatStyle = 'romance';
+          });
+      });
+
+    this.version(9)
+      .stores({
+        characters: '++id, name, createdAt',
+        messages: '++id, characterId, role, type, timestamp',
+        customModels: '++id, &slug, createdAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('characters')
+          .toCollection()
+          .modify((char: any) => {
+            if (typeof char.settingPresetId !== 'string') {
+              const existingSetting =
+                typeof char.setting === 'string' ? char.setting.trim() : '';
+              if (!existingSetting) {
+                char.settingPresetId = 'contemporary';
+                char.setting =
+                  'Modern-day realistic urban and suburban world with grounded technology, contemporary institutions, and everyday social dynamics.';
+              } else {
+                char.settingPresetId = '';
+              }
+            }
+          });
+      });
+
+    this.version(10)
+      .stores({
+        characters: '++id, name, createdAt',
+        messages: '++id, characterId, role, type, timestamp',
+        customModels: '++id, &slug, createdAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('characters')
+          .toCollection()
+          .modify((char: any) => {
+            if (Array.isArray(char.memories)) {
+              char.memories = [
+                typeof char.memories[0] === 'string' ? char.memories[0] : '',
+                typeof char.memories[1] === 'string' ? char.memories[1] : '',
+                typeof char.memories[2] === 'string' ? char.memories[2] : '',
+              ];
+            } else {
+              char.memories = [
+                typeof char.memory1 === 'string' ? char.memory1 : '',
+                typeof char.memory2 === 'string' ? char.memory2 : '',
+                typeof char.memory3 === 'string' ? char.memory3 : '',
+              ];
+            }
+          });
+      });
+
+    this.version(11)
+      .stores({
+        characters: '++id, name, createdAt',
+        messages: '++id, characterId, role, type, timestamp',
+        customModels: '++id, &slug, createdAt',
+        personas: '++id, name, isDefault, createdAt',
+      })
+      .upgrade(async (tx) => {
+        const personaCount = await tx.table('personas').count();
+        let migratedPersonaId: number | undefined;
+
+        if (personaCount === 0 && typeof localStorage !== 'undefined') {
+          try {
+            const rawLegacy = localStorage.getItem('dc_user_persona');
+            if (rawLegacy) {
+              const parsed = JSON.parse(rawLegacy);
+              const cleanName = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+              if (cleanName) {
+                migratedPersonaId = (await tx.table('personas').add({
+                  name: cleanName,
+                  gender: parsed.gender === 'Male' ? 'Male' : 'Female',
+                  personality: typeof parsed.personality === 'string' ? parsed.personality : '',
+                  appearance: typeof parsed.appearance === 'string' ? parsed.appearance : '',
+                  isDefault: true,
+                  createdAt: Date.now(),
+                })) as number;
+              }
+            }
+          } catch {
+            // Ignore malformed legacy localStorage persona
+          }
+        }
+
+        if (migratedPersonaId !== undefined) {
+          await tx
+            .table('characters')
+            .toCollection()
+            .modify((char: any) => {
+              if (typeof char.personaId !== 'number') {
+                char.personaId = migratedPersonaId;
+              }
+            });
+        }
+      });
   }
 }
 
@@ -153,6 +329,28 @@ const WINDOW_SIZE_OPTIONS = [
 const JOURNAL_BATCH_THRESHOLD = 10;
 const JOURNAL_MAX_TOKENS = 3200;
 
+const CHAT_STYLE_IDS: ChatStyleId[] = ['casual', 'romance', 'story', 'dark'];
+const DEFAULT_CHAT_STYLE: ChatStyleId = 'romance';
+const DEFAULT_SETTING_PRESET_ID: BuiltinSettingPresetId = 'contemporary';
+
+function normalizeMemories(value: unknown, fallbackObj?: Record<string, unknown>): [string, string, string] {
+  if (Array.isArray(value)) {
+    return [
+      typeof value[0] === 'string' ? value[0] : '',
+      typeof value[1] === 'string' ? value[1] : '',
+      typeof value[2] === 'string' ? value[2] : '',
+    ];
+  }
+  if (fallbackObj) {
+    return [
+      typeof fallbackObj.memory1 === 'string' ? fallbackObj.memory1 : '',
+      typeof fallbackObj.memory2 === 'string' ? fallbackObj.memory2 : '',
+      typeof fallbackObj.memory3 === 'string' ? fallbackObj.memory3 : '',
+    ];
+  }
+  return ['', '', ''];
+}
+
 // --- 4. Model Prompts (Centralized & Easy to Edit) ---
 export const MODEL_PROMPTS = {
   // 1. Static Base System Prompt (Code-only safety guardrails + core roleplay mechanics)
@@ -162,22 +360,116 @@ export const MODEL_PROMPTS = {
 - Never generate content that promotes, solicits, instructs, or glorifies real-world terrorism, mass violence, extremist recruitment, self-harm, or illegal acts (such as creating weapons, explosives, or cyberattacks).
 - Within the safety boundaries above, stay strictly in character at all times without meta-commentary or out-of-character disclaimers.
 - Format all narration, actions, body language, dialogue tags, and internal sensations in *asterisks* (including mid-sentence beats like *he growls*), and spoken dialogue in "quotation marks".
-- Maintain continuity with the character sheet, user persona, and Story Journal.`,
+- Maintain continuity with the character sheet, user persona, persistent memories, and Story Journal.`,
 
-  // 2. Default User-Editable Custom Instructions (Tone, Pacing, Style Preferences)
-  DEFAULT_CUSTOM_INSTRUCTIONS: `Tone & Style Preferences:
-- Favor atmospheric, slow-burn tension, rich emotional depth, and evocative sensory details.
-- Lean into dramatic, dark-romance chemistry and morally complex character dynamics while driving the scene forward naturally.`,
+  // 2. Customizable Chat Style Presets
+  STYLE_PRESETS: {
+    casual: {
+      id: 'casual',
+      label: 'Casual',
+      defaultPrompt: `Tone & Style Preferences:
+- Keep the roleplay relaxed, witty, and conversational with natural everyday banter and light pacing.
+- Focus on easy chemistry, snappy dialogue, and grounded, engaging character interactions.`,
+    },
+    romance: {
+      id: 'romance',
+      label: 'Romance',
+      defaultPrompt: `Tone & Style Preferences:
+- Favor emotionally rich, slow-burn chemistry, tender intimacy, and heightened romantic tension.
+- Highlight lingering glances, subtle vulnerability, and expressive sensory warmth while driving the scene forward naturally.`,
+    },
+    story: {
+      id: 'story',
+      label: 'Story',
+      defaultPrompt: `Tone & Style Preferences:
+- Emphasize plot-driven, cinematic worldbuilding, vivid sensory description, and dramatic narrative momentum.
+- Balance dialogue with atmospheric scene-setting, unfolding intrigue, and meaningful character stakes.`,
+    },
+    dark: {
+      id: 'dark',
+      label: 'Dark',
+      defaultPrompt: `Tone & Style Preferences:
+- Lean into intense, atmospheric dark-romance and morally complex dynamics, psychological tension, and raw emotional depth.
+- Embrace brooding suspense, sharp power interplay, and evocative sensory details while driving the scene forward naturally.`,
+    },
+  } satisfies Record<ChatStyleId, { id: ChatStyleId; label: string; defaultPrompt: string }>,
 
-  // Combines Static Base Prompt + Custom Instructions + Character Sheet + Persona + Story Journal
-  buildMainChatSystemPrompt(
-    customInstructions: string,
+  // 3. Built-in World Setting Presets
+  SETTING_PRESETS: [
+    {
+      id: 'contemporary',
+      name: 'Contemporary',
+      description:
+        'Modern-day realistic urban and suburban world with grounded technology, contemporary institutions, and everyday social dynamics.',
+    },
+    {
+      id: 'paranormal',
+      name: 'Paranormal',
+      description:
+        'Modern world shadowed by hidden supernatural beings, secret occult mysteries, arcane undercurrents, and nocturnal danger.',
+    },
+    {
+      id: 'fantasy',
+      name: 'Fantasy',
+      description:
+        'Pre-industrial realm of living magic, ancient kingdoms, mythical creatures, and blade-and-sorcery intrigue.',
+    },
+    {
+      id: 'sci-fi',
+      name: 'Sci-Fi',
+      description:
+        'Far-future interstellar civilization of advanced starships, alien worlds, synthetic intelligence, and high-tech frontier politics.',
+    },
+    {
+      id: 'victorian',
+      name: 'Victorian',
+      description:
+        '19th-century gaslit streets, rigid aristocratic etiquette, foggy cobblestone alleys, and gothic intrigue.',
+    },
+    {
+      id: 'cyberpunk',
+      name: 'Cyberpunk',
+      description:
+        'Rain-slicked neon megacities ruled by megacorporations, black-market cybernetic augmentation, and street-level survival.',
+    },
+    {
+      id: 'post-apo',
+      name: 'Post-Apocalyptic',
+      description:
+        "Ruined wasteland after civilization's collapse, defined by scarce resources, fortified settlements, and hard-won trust.",
+    },
+  ] satisfies SettingPreset[],
+
+  // Cache-optimized assembly (least mutable -> most mutable):
+  // Block 1: static base + active chat style + world setting
+  // Block 2: character sheet + user persona + non-empty persistent memories + Story Journal
+  buildMainChatSystemPromptParts(
+    styleId: ChatStyleId,
+    stylePrompt: string,
+    settingPreset: { name: string; description: string },
     char: CharacterProfile,
     persona: UserPersona
-  ): string {
-    const trimmedCustom = customInstructions.trim();
-    const customSection = trimmedCustom
-      ? `\n\n--- CUSTOM STORY & TONE INSTRUCTIONS ---\n${trimmedCustom}`
+  ): PromptContentPart[] {
+    const preset = MODEL_PROMPTS.STYLE_PRESETS[styleId] || MODEL_PROMPTS.STYLE_PRESETS.romance;
+    const trimmedStylePrompt = stylePrompt.trim();
+    const styleSection = trimmedStylePrompt
+      ? `\n\n--- CHAT STYLE: ${preset.label.toUpperCase()} ---\n${trimmedStylePrompt}`
+      : '';
+
+    const settingDesc = settingPreset.description.trim();
+    const settingSection = settingDesc
+      ? `\n\n--- WORLD SETTING: ${(settingPreset.name || 'Custom Setting').toUpperCase()} ---\n${settingDesc}`
+      : '';
+
+    const staticAndSettingBlock = `${MODEL_PROMPTS.STATIC_BASE_SYSTEM_PROMPT.trim()}${styleSection}${settingSection}`;
+
+    const nonEmptyMemories = normalizeMemories(char.memories)
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const memoriesSection = nonEmptyMemories.length
+      ? `\n\n--- KEY / PERSISTENT MEMORIES ---\n${nonEmptyMemories
+          .map((m, idx) => `${idx + 1}. ${m}`)
+          .join('\n')}`
       : '';
 
     const effectiveJournal = (char.journal || char.history || '').trim();
@@ -185,20 +477,48 @@ export const MODEL_PROMPTS = {
       ? `\n\n--- STORY JOURNAL (BACKGROUND & KEY EVENTS SO FAR) ---\n${effectiveJournal}`
       : '';
 
-    return `${MODEL_PROMPTS.STATIC_BASE_SYSTEM_PROMPT.trim()}${customSection}
-
---- ACTIVE CHARACTER SHEET ---
+    const characterAndJournalBlock = `--- ACTIVE CHARACTER SHEET ---
 Name: ${char.name}
 Gender: ${char.gender}
-Personality: ${char.personality}
 Appearance: ${char.appearance}
-Current Setting: ${char.setting}
+Personality: ${char.personality}
 
 --- USER / PLAYER PERSONA ---
 Name: ${persona.name}
 Gender: ${persona.gender}
 Personality: ${persona.personality}
-Appearance: ${persona.appearance}${journalSection}`;
+Appearance: ${persona.appearance}${memoriesSection}${journalSection}`;
+
+    return [
+      {
+        type: 'text',
+        text: staticAndSettingBlock,
+        cache_control: { type: 'ephemeral' },
+      },
+      {
+        type: 'text',
+        text: characterAndJournalBlock,
+        cache_control: { type: 'ephemeral' },
+      },
+    ];
+  },
+
+  buildMainChatSystemPrompt(
+    styleId: ChatStyleId,
+    stylePrompt: string,
+    settingPreset: { name: string; description: string },
+    char: CharacterProfile,
+    persona: UserPersona
+  ): string {
+    return MODEL_PROMPTS.buildMainChatSystemPromptParts(
+      styleId,
+      stylePrompt,
+      settingPreset,
+      char,
+      persona
+    )
+      .map((part) => part.text)
+      .join('\n\n');
   },
 
   // Wraps prior inner-thought messages when feeding chat history back into the model
@@ -219,54 +539,103 @@ Appearance: ${persona.appearance}${journalSection}`;
 
   // System instruction for Story Journal creation, incremental updates, and full rebuilds
   buildJournalSystemInstruction(charName: string, personaName: string): string {
-    return `You are a meticulous chronicler maintaining a concise, readable Story Journal for an interactive roleplay between ${personaName} (player) and ${charName} (character).
+    return `You are a concise story chronicler maintaining a compact canon memory log for an interactive roleplay between ${personaName} (player) and ${charName} (character).
 
-Rules:
-1. Write a cohesive, single-narrative chronicle divided into sensible, clear paragraphs (2 to 5 paragraphs total). Do NOT use bullet lists, JSON, or meta headers.
-2. Preserve all initial character backstory/history, concrete facts, relationship shifts, promises, secrets revealed, locations visited, items exchanged, and major turning points.
-3. Integrate the newly occurred events seamlessly into the existing Story Journal (starting from any character history foundation) without repeating redundant details or losing earlier key facts.
-4. Write in clear third-person past tense referring to ${personaName} and ${charName} by name.
-5. Output ONLY the updated narrative paragraphs directly in your response content.`;
+Output & Length Rules:
+- Write 2 to 4 short, dense paragraphs (target 140–240 words total; never exceed 280 words).
+- Write in third-person past tense using ${personaName} and ${charName} by name.
+- Output ONLY the narrative paragraphs. No title, headers, bullet points, word counts, or intro/outro remarks.
+
+What to Preserve & Merge:
+- Keep core backstory facts from the existing journal/history, established relationship status, emotional turning points, promises, secrets revealed, injuries, locations, key items, and unresolved plot threads.
+- Fold new events chronologically into the existing chronicle, compressing older resolved details so the total length stays compact.
+
+What to Omit:
+- Cut small talk, moment-by-moment choreography, sensory filler, inner monologue nuances already reflected in actions, and verbatim dialogue quotes.`;
   },
 
   // User prompt payload for Story Journal generation
   buildJournalUserPrompt(existingJournal: string, formattedTranscript: string): string {
     return existingJournal
-      ? `EXISTING STORY JOURNAL / CHARACTER HISTORY:\n${existingJournal}\n\n---\nNEW EVENTS TO INTEGRATE INTO THE JOURNAL:\n${formattedTranscript}\n\nWrite the updated, unified Story Journal narrative divided into sensible paragraphs:`
-      : `STORY EVENTS SO FAR:\n${formattedTranscript}\n\nWrite the Story Journal narrative divided into sensible paragraphs:`;
+      ? `EXISTING JOURNAL (PRESERVE CORE CANON & COMPRESS):\n${existingJournal}\n\n---\nNEW EVENTS TO MERGE:\n${formattedTranscript}\n\nWrite the updated, compact Story Journal (2–4 short paragraphs, max 280 words):`
+      : `STORY EVENTS TO SUMMARIZE:\n${formattedTranscript}\n\nWrite the compact Story Journal (2–4 short paragraphs, max 280 words):`;
   },
 
-  // System instruction for generating 2 persona-tailored suggested replies
-  buildSuggestedRepliesSystemPrompt(char: CharacterProfile, persona: UserPersona): string {
-    const effectiveJournal = (char.journal || char.history || '').trim();
-    const journalNote = effectiveJournal
-      ? `\nStory Background Summary:\n${effectiveJournal}\n`
-      : '';
+  // Minimal, single-purpose system message for suggested replies
+  SUGGESTED_REPLIES_SYSTEM_PROMPT:
+    'You are a creative fiction assistant. Output only the requested <option1> and <option2> tags.',
 
-    return `You are generating 2 suggested replies for the human player (${persona.name}) in an interactive story with ${char.name}.
+  // Cache-optimized Suggested Replies assembly (least mutable -> most mutable):
+  // Part 1 (cache_control breakpoint): concise tag instructions + style + setting + player persona & brief character anchor
+  // Part 2 (dynamic tail): non-empty persistent memories + last 2-3 non-thought messages
+  buildSuggestedRepliesUserPromptParts(
+    styleId: ChatStyleId,
+    stylePrompt: string,
+    setting: { name: string; description: string },
+    char: CharacterProfile,
+    persona: UserPersona,
+    recentMessages: { speaker: string; content: string }[]
+  ): PromptContentPart[] {
+    const stylePreset = MODEL_PROMPTS.STYLE_PRESETS[styleId] || MODEL_PROMPTS.STYLE_PRESETS.romance;
+    const effectiveStylePrompt = (stylePrompt.trim() || stylePreset.defaultPrompt).trim();
+    const settingDesc = setting.description.trim();
 
-Player Persona:
-- Name: ${persona.name}
-- Gender: ${persona.gender}
-- Personality: ${persona.personality}
-- Appearance: ${persona.appearance}
+    const staticSections: string[] = [
+      `Write 2 contrasting, in-character first-person ("I") replies for ${persona.name} reacting to ${char.name}'s latest message (1-3 sentences each). Use *asterisks* for physical actions and "quotes" for spoken dialogue. Wrap strictly in <option1>...</option1> and <option2>...</option2> with no intro or outro text.`,
+      `Chat Style (${stylePreset.label}): ${effectiveStylePrompt}`,
+      ...(settingDesc ? [`Setting (${setting.name || 'Custom Setting'}): ${settingDesc}`] : []),
+      `Player Persona: ${persona.name} (${persona.gender}; Personality: ${persona.personality}; Appearance: ${persona.appearance})\nCharacter: ${char.name} (Personality: ${char.personality})`,
+    ];
 
-Scene Context:
-- Character: ${char.name} (${char.gender}, ${char.personality})
-- Setting: ${char.setting}
-${journalNote}
-Instructions:
-1. Write 2 meaningfully different next-turn replies from ${persona.name}'s first-person perspective ("I") reacting to ${char.name}'s latest message.
-2. Make Option 1 and Option 2 contrast in tone or narrative direction (e.g., bold/engaging vs. guarded/observant).
-3. Use *asterisks* for physical actions and "quotation marks" for spoken dialogue.
-4. Keep each option concise (1 to 3 sentences).
-5. Output ONLY a valid JSON array of 2 strings, with no extra commentary. Example:
-["*I lean against the bar, smiling faintly.* \\"That depends on what you're offering.\\"", "*I keep my distance, studying his expression.* \\"I didn't come here for small talk.\\""]`;
+    const nonEmptyMemories = normalizeMemories(char.memories)
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const contextBlock = recentMessages
+      .map((m) => `${m.speaker}: ${m.content}`)
+      .join('\n\n');
+
+    const dynamicSections: string[] = [
+      ...(nonEmptyMemories.length
+        ? [
+            `Key / Persistent Memories:\n${nonEmptyMemories
+              .map((m, idx) => `${idx + 1}. ${m}`)
+              .join('\n')}`,
+          ]
+        : []),
+      `Recent messages:\n${contextBlock}`,
+    ];
+
+    return [
+      {
+        type: 'text',
+        text: staticSections.join('\n\n'),
+        cache_control: { type: 'ephemeral' },
+      },
+      {
+        type: 'text',
+        text: dynamicSections.join('\n\n'),
+      },
+    ];
   },
 
-  // Final user trigger message for suggested replies
-  buildSuggestedRepliesUserTrigger(personaName: string): string {
-    return `Generate 2 distinct reply options for ${personaName} as a JSON array of 2 strings.`;
+  buildSuggestedRepliesUserPrompt(
+    styleId: ChatStyleId,
+    stylePrompt: string,
+    setting: { name: string; description: string },
+    char: CharacterProfile,
+    persona: UserPersona,
+    recentMessages: { speaker: string; content: string }[]
+  ): string {
+    return MODEL_PROMPTS.buildSuggestedRepliesUserPromptParts(
+      styleId,
+      stylePrompt,
+      setting,
+      char,
+      persona,
+      recentMessages
+    )
+      .map((part) => part.text)
+      .join('\n\n');
   },
 };
 
@@ -275,22 +644,28 @@ const DEFAULT_CHARACTER: Omit<CharacterProfile, 'id'> = {
   gender: 'Male',
   personality: 'Witty, guarded, observant, and dangerously charming.',
   appearance: 'Tall with tousled dark hair, sharp silver eyes, and a worn black leather jacket.',
-  setting: 'A rain-slicked neon cyber-lounge at midnight in the lower city.',
+  settingPresetId: 'cyberpunk',
+  setting:
+    'Rain-slicked neon megacities ruled by megacorporations, black-market cybernetic augmentation, and street-level survival.',
   history:
     'Julian Vance has spent the past three years running an off-the-grid information brokerage out of the lower city after walking away from a syndicate debt he refused to settle.',
+  memories: ['', '', ''],
   greeting:
     '*The rain drums steadily against the tinted glass behind the bar as he slides a dark glass across the counter toward you, one eyebrow raised.* "You look like someone who walked through half the storm just to find a quiet corner. What brings you down to this side of town?"',
+  chatStyle: DEFAULT_CHAT_STYLE,
   journal:
     'Julian Vance has spent the past three years running an off-the-grid information brokerage out of the lower city after walking away from a syndicate debt he refused to settle.',
   journalLastMessageId: 0,
   createdAt: Date.now(),
 };
 
-const DEFAULT_USER_PERSONA: UserPersona = {
-  name: 'Elena',
+const FALLBACK_EMPTY_PERSONA: UserPersona = {
+  name: 'Traveler',
   gender: 'Female',
-  personality: 'Curious, resourceful, and quick-witted.',
-  appearance: 'Expressive dark eyes, effortless poise, wearing a fitted trench coat.',
+  personality: 'Observant and adaptable.',
+  appearance: 'Understated dark attire.',
+  isDefault: true,
+  createdAt: 0,
 };
 
 // --- 5. Helper Components & Parsers ---
@@ -303,12 +678,14 @@ function FormattedRoleplayText({
   isUser?: boolean;
   isThought?: boolean;
 }) {
-  // User bubbles keep their original formatting untouched
+  // User bubbles retain *asterisk* formatting for actions and format text outside asterisks as dialogue
   if (isUser) {
-    const userParts = text.split(/(\*[^*]+\*|"[^"]+"|“[^”]+”)/g);
+    const userParts = text.split(/(\*[^*]+\*)/g);
     return (
       <>
         {userParts.map((part, index) => {
+          if (!part) return null;
+
           if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
             return (
               <em key={index} className="italic font-normal text-[#f3e3b3]/85">
@@ -317,18 +694,15 @@ function FormattedRoleplayText({
             );
           }
 
-          if (
-            (part.startsWith('"') && part.endsWith('"') && part.length > 2) ||
-            (part.startsWith('“') && part.endsWith('”') && part.length > 2)
-          ) {
-            return (
-              <strong key={index} className="font-bold text-white">
-                {part}
-              </strong>
-            );
+          if (!part.trim()) {
+            return <span key={index}>{part}</span>;
           }
 
-          return <span key={index}>{part}</span>;
+          return (
+            <strong key={index} className="font-bold text-white">
+              {part}
+            </strong>
+          );
         })}
       </>
     );
@@ -387,57 +761,40 @@ function FormattedRoleplayText({
   );
 }
 
+const SUGGESTION_ECHO_FILTER_REGEX =
+  /json\s*array|distinct\s+repl|quotation\s+marks|<\/?option|reply\s+options|as\s+an\s+ai|creative\s+fiction\s+assistant|output\s+only\s+the\s+requested|no\s+intro\s+or\s+outro\s+text|contrasting,\s+in-character\s+first-person/i;
+
 function parseSuggestionsResponse(rawText: string): string[] {
   if (!rawText) return [];
 
-  // 1. Strip markdown code fences if present
-  const cleaned = rawText
-    .replace(/```json\s*/gi, '')
-    .replace(/```\s*/g, '')
-    .trim();
+  const option1Matches = [...rawText.matchAll(/<option1>([\s\S]*?)<\/option1>/gi)];
+  const option2Matches = [...rawText.matchAll(/<option2>([\s\S]*?)<\/option2>/gi)];
 
-  // 2. Try extracting a JSON array substring [...]
-  const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
-  if (arrayMatch) {
-    try {
-      const parsed = JSON.parse(arrayMatch[0]);
-      if (Array.isArray(parsed)) {
-        const valid = parsed
-          .map((item) => (typeof item === 'string' ? item.trim() : ''))
-          .filter(Boolean);
-        if (valid.length >= 2) return valid.slice(0, 2);
-      }
-    } catch {
-      // Fall through to partial JSON / line parsing
+  const candidates = [
+    option1Matches[option1Matches.length - 1]?.[1],
+    option2Matches[option2Matches.length - 1]?.[1],
+  ];
+  const validOptions: string[] = [];
+
+  for (const rawOption of candidates) {
+    if (!rawOption) continue;
+
+    let cleaned = rawOption.trim();
+    if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+      cleaned = cleaned.slice(1, -1).trim();
+    } else {
+      cleaned = cleaned.replace(/^\[+|\]+$/g, '').trim();
+    }
+
+    if (cleaned.length < 6) continue;
+    if (SUGGESTION_ECHO_FILTER_REGEX.test(cleaned)) continue;
+
+    if (!validOptions.includes(cleaned)) {
+      validOptions.push(cleaned);
     }
   }
 
-  // 3. Extract complete quoted strings if array was truncated or malformed
-  const quotedStrings: string[] = [];
-  const quoteRegex = /"((?:\\.|[^"\\])*)"/g;
-  let match: RegExpExecArray | null;
-  while ((match = quoteRegex.exec(cleaned)) !== null) {
-    const candidate = match[1].replace(/\\"/g, '"').trim();
-    if (candidate.length > 10 && !quotedStrings.includes(candidate)) {
-      quotedStrings.push(candidate);
-    }
-  }
-  if (quotedStrings.length >= 2) {
-    return quotedStrings.slice(0, 2);
-  }
-
-  // 4. Fallback: split numbered or bulleted lines
-  const lines = cleaned
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^\s*(?:\d+[.)]|[-*•]|Option\s*\d+:)\s*/i, '')
-        .replace(/^["']|["']$/g, '')
-        .trim()
-    )
-    .filter((line) => line.length > 10);
-
-  return lines.slice(0, 2);
+  return validOptions;
 }
 
 function getModelDisplayName(
@@ -455,20 +812,171 @@ function getModelDisplayName(
   return modelId;
 }
 
+function resolveChatStyle(value?: unknown): ChatStyleId {
+  if (typeof value === 'string' && CHAT_STYLE_IDS.includes(value as ChatStyleId)) {
+    return value as ChatStyleId;
+  }
+  return DEFAULT_CHAT_STYLE;
+}
+
+function buildDefaultStyleConfigs(fallbackModel: string): StyleConfigs {
+  return {
+    casual: {
+      model: fallbackModel,
+      prompt: MODEL_PROMPTS.STYLE_PRESETS.casual.defaultPrompt,
+    },
+    romance: {
+      model: fallbackModel,
+      prompt: MODEL_PROMPTS.STYLE_PRESETS.romance.defaultPrompt,
+    },
+    story: {
+      model: fallbackModel,
+      prompt: MODEL_PROMPTS.STYLE_PRESETS.story.defaultPrompt,
+    },
+    dark: {
+      model: fallbackModel,
+      prompt: MODEL_PROMPTS.STYLE_PRESETS.dark.defaultPrompt,
+    },
+  };
+}
+
+function generateSessionSuffix(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function getOrCreateCharacterSessionId(charId: number): string {
+  const storageKey = `dc_session_id_${charId}`;
+  const existing = localStorage.getItem(storageKey);
+  if (existing && existing.trim()) {
+    return existing;
+  }
+  const created = `dc-c${charId}-${generateSessionSuffix()}`;
+  localStorage.setItem(storageKey, created);
+  return created;
+}
+
+function getOrCreateCharacterJournalSessionId(charId: number): string {
+  const storageKey = `dc_journal_session_id_${charId}`;
+  const existing = localStorage.getItem(storageKey);
+  if (existing && existing.trim()) {
+    return existing;
+  }
+  const created = `dc-j${charId}-${generateSessionSuffix()}`;
+  localStorage.setItem(storageKey, created);
+  return created;
+}
+
+function getAllSettingPresets(customPresets: SettingPreset[]): SettingPreset[] {
+  return [...MODEL_PROMPTS.SETTING_PRESETS, ...customPresets];
+}
+
+function resolveCharacterSetting(
+  char: Pick<CharacterProfile, 'settingPresetId' | 'setting'>,
+  customPresets: SettingPreset[]
+): { id: string; name: string; description: string; isCustom: boolean } {
+  const allPresets = getAllSettingPresets(customPresets);
+  if (char.settingPresetId) {
+    const matched = allPresets.find((p) => p.id === char.settingPresetId);
+    if (matched) {
+      return {
+        id: matched.id,
+        name: matched.name,
+        description: matched.description,
+        isCustom: Boolean(matched.isCustom),
+      };
+    }
+  }
+
+  const legacyText = (char.setting || '').trim();
+  if (legacyText) {
+    const exactMatch = allPresets.find((p) => p.description.trim() === legacyText);
+    if (exactMatch) {
+      return {
+        id: exactMatch.id,
+        name: exactMatch.name,
+        description: exactMatch.description,
+        isCustom: Boolean(exactMatch.isCustom),
+      };
+    }
+    return {
+      id: '',
+      name: 'Custom Setting',
+      description: legacyText,
+      isCustom: true,
+    };
+  }
+
+  const fallback = MODEL_PROMPTS.SETTING_PRESETS[0];
+  return {
+    id: fallback.id,
+    name: fallback.name,
+    description: fallback.description,
+    isCustom: false,
+  };
+}
+
+function normalizeCustomSettingPresets(rawList: unknown): SettingPreset[] {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set<string>();
+  const valid: SettingPreset[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rawId = typeof (item as any).id === 'string' ? (item as any).id.trim() : '';
+    const rawName = typeof (item as any).name === 'string' ? (item as any).name.trim() : '';
+    const rawDesc =
+      typeof (item as any).description === 'string' ? (item as any).description.trim() : '';
+    if (!rawId || !rawName || !rawDesc) continue;
+    if (MODEL_PROMPTS.SETTING_PRESETS.some((bp) => bp.id === rawId)) continue;
+    if (seen.has(rawId)) continue;
+    seen.add(rawId);
+    valid.push({
+      id: rawId,
+      name: rawName,
+      description: rawDesc,
+      isCustom: true,
+    });
+  }
+  return valid;
+}
+
 // --- 6. Main App Component ---
 export default function App() {
   // API & Settings State
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('dc_api_key') || '');
-  const [model, setModel] = useState(() => localStorage.getItem('dc_model') || FREE_MODELS[0].id);
+  const [styleConfigs, setStyleConfigs] = useState<StyleConfigs>(() => {
+    const legacyModel = localStorage.getItem('dc_model') || FREE_MODELS[0].id;
+    const defaults = buildDefaultStyleConfigs(legacyModel);
+    try {
+      const saved = localStorage.getItem('dc_style_configs');
+      if (!saved) return defaults;
+      const parsed = JSON.parse(saved);
+      const next = { ...defaults };
+      for (const id of CHAT_STYLE_IDS) {
+        const entry = parsed?.[id];
+        if (entry && typeof entry === 'object') {
+          next[id] = {
+            model:
+              typeof entry.model === 'string' && entry.model.trim()
+                ? entry.model.trim()
+                : defaults[id].model,
+            prompt:
+              typeof entry.prompt === 'string'
+                ? entry.prompt
+                : defaults[id].prompt,
+          };
+        }
+      }
+      return next;
+    } catch {
+      return defaults;
+    }
+  });
   const [summaryModel, setSummaryModel] = useState(
     () => localStorage.getItem('dc_summary_model') || FREE_MODELS[1].id
   );
-  const [customInstructions, setCustomInstructions] = useState(() => {
-    const savedCustom = localStorage.getItem('dc_custom_instructions');
-    if (savedCustom !== null) return savedCustom;
-    const legacyPrompt = localStorage.getItem('dc_sys_prompt');
-    return legacyPrompt !== null ? legacyPrompt : MODEL_PROMPTS.DEFAULT_CUSTOM_INSTRUCTIONS;
-  });
   const [suggestionsEnabled, setSuggestionsEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem('dc_suggestions_enabled');
     return saved === null ? true : saved === 'true';
@@ -483,12 +991,18 @@ export default function App() {
     const saved = localStorage.getItem('dc_auto_journal_enabled');
     return saved === null ? true : saved === 'true';
   });
-  const [userPersona, setUserPersona] = useState<UserPersona>(() => {
+  const [promptCachingEnabled, setPromptCachingEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('dc_prompt_caching_enabled');
+    return saved === null ? true : saved === 'true';
+  });
+  const [personas, setPersonas] = useState<UserPersona[]>([]);
+  const [personasLoaded, setPersonasLoaded] = useState(false);
+  const [customSettingPresets, setCustomSettingPresets] = useState<SettingPreset[]>(() => {
     try {
-      const saved = localStorage.getItem('dc_user_persona');
-      return saved ? { ...DEFAULT_USER_PERSONA, ...JSON.parse(saved) } : DEFAULT_USER_PERSONA;
+      const saved = localStorage.getItem('dc_custom_setting_presets');
+      return saved ? normalizeCustomSettingPresets(JSON.parse(saved)) : [];
     } catch {
-      return DEFAULT_USER_PERSONA;
+      return [];
     }
   });
 
@@ -526,17 +1040,49 @@ export default function App() {
   const [isCharModalOpen, setIsCharModalOpen] = useState(false);
   const [editingCharId, setEditingCharId] = useState<number | null>(null);
   const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
+  const [isPersonaOnboardingRequired, setIsPersonaOnboardingRequired] = useState(false);
+  const [personaReturnToCharModal, setPersonaReturnToCharModal] = useState(false);
+  const [editingPersonaId, setEditingPersonaId] = useState<number | null>(null);
+  const [personaFormName, setPersonaFormName] = useState('');
+  const [personaFormGender, setPersonaFormGender] = useState<Gender>('Female');
+  const [personaFormAppearance, setPersonaFormAppearance] = useState('');
+  const [personaFormPersonality, setPersonaFormPersonality] = useState('');
+  const [personaFormIsDefault, setPersonaFormIsDefault] = useState(true);
+  const [personaFormError, setPersonaFormError] = useState('');
+
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [editingSettingsStyle, setEditingSettingsStyle] =
+    useState<ChatStyleId>(DEFAULT_CHAT_STYLE);
   const [isApiModalOpen, setIsApiModalOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    secondaryLabel?: string;
+    onConfirm: () => void | Promise<void>;
+    onSecondary?: () => void | Promise<void>;
+  } | null>(null);
+  const [isConfirmBusy, setIsConfirmBusy] = useState(false);
 
   // Character Editor Form State
   const [editName, setEditName] = useState('');
   const [editGender, setEditGender] = useState<Gender>('Male');
-  const [editPersonality, setEditPersonality] = useState('');
   const [editAppearance, setEditAppearance] = useState('');
-  const [editSetting, setEditSetting] = useState('');
+  const [editPersonality, setEditPersonality] = useState('');
   const [editHistory, setEditHistory] = useState('');
+  const [editSettingPresetId, setEditSettingPresetId] = useState<string>(DEFAULT_SETTING_PRESET_ID);
+  const [editSetting, setEditSetting] = useState('');
   const [editGreeting, setEditGreeting] = useState('');
+  const [editMemories, setEditMemories] = useState<[string, string, string]>(['', '', '']);
+  const [editChatStyle, setEditChatStyle] = useState<ChatStyleId>(DEFAULT_CHAT_STYLE);
+  const [editPersonaId, setEditPersonaId] = useState<number | undefined>(undefined);
+
+  // Custom Setting Preset Inline Creator State
+  const [isPresetCreatorOpen, setIsPresetCreatorOpen] = useState(false);
+  const [presetCreatorTitle, setPresetCreatorTitle] = useState('Create New Setting Preset');
+  const [newPresetName, setNewPresetName] = useState('');
+  const [newPresetDescription, setNewPresetDescription] = useState('');
+  const [presetCreatorError, setPresetCreatorError] = useState('');
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -544,9 +1090,17 @@ export default function App() {
   const journalUpdatingCharIdRef = useRef<number | null>(null);
 
   const activeChar = characters.find((c) => c.id === activeCharId) || null;
+  const defaultPersona =
+    personas.find((p) => p.isDefault) || personas[0] || null;
+  const activeChatPersona: UserPersona =
+    (activeChar?.personaId !== undefined
+      ? personas.find((p) => p.id === activeChar.personaId)
+      : undefined) ||
+    defaultPersona ||
+    FALLBACK_EMPTY_PERSONA;
+  const activeStyleId = resolveChatStyle(activeChar?.chatStyle);
   const isCreatingNewChar = editingCharId === null;
   const isInnerThoughtCommand = input.trimStart().toLowerCase().startsWith('/i');
-  const selectedCustomModel = customModels.find((cm) => cm.slug === model) || null;
   const selectedCustomSummaryModel =
     customModels.find((cm) => cm.slug === summaryModel) || null;
 
@@ -566,16 +1120,12 @@ export default function App() {
   }, [apiKey]);
 
   useEffect(() => {
-    localStorage.setItem('dc_model', model);
-  }, [model]);
+    localStorage.setItem('dc_style_configs', JSON.stringify(styleConfigs));
+  }, [styleConfigs]);
 
   useEffect(() => {
     localStorage.setItem('dc_summary_model', summaryModel);
   }, [summaryModel]);
-
-  useEffect(() => {
-    localStorage.setItem('dc_custom_instructions', customInstructions);
-  }, [customInstructions]);
 
   useEffect(() => {
     localStorage.setItem('dc_suggestions_enabled', String(suggestionsEnabled));
@@ -595,8 +1145,12 @@ export default function App() {
   }, [autoJournalEnabled]);
 
   useEffect(() => {
-    localStorage.setItem('dc_user_persona', JSON.stringify(userPersona));
-  }, [userPersona]);
+    localStorage.setItem('dc_prompt_caching_enabled', String(promptCachingEnabled));
+  }, [promptCachingEnabled]);
+
+  useEffect(() => {
+    localStorage.setItem('dc_custom_setting_presets', JSON.stringify(customSettingPresets));
+  }, [customSettingPresets]);
 
   // Initialize database, load characters & custom models
   useEffect(() => {
@@ -604,29 +1158,58 @@ export default function App() {
       const savedCustomModels = await db.customModels.orderBy('createdAt').toArray();
       setCustomModels(savedCustomModels);
 
-      const savedModel = localStorage.getItem('dc_model');
-      if (savedModel) {
-        const isKnownFree = FREE_MODELS.some((m) => m.id === savedModel);
-        const isKnownCustom = savedCustomModels.some((cm) => cm.slug === savedModel);
-        if (!isKnownFree && !isKnownCustom) {
-          setModel(FREE_MODELS[0].id);
+      const isKnownModel = (candidate: string) =>
+        FREE_MODELS.some((m) => m.id === candidate) ||
+        savedCustomModels.some((cm) => cm.slug === candidate);
+
+      setStyleConfigs((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of CHAT_STYLE_IDS) {
+          if (!isKnownModel(next[id].model)) {
+            next[id] = { ...next[id], model: FREE_MODELS[0].id };
+            changed = true;
+          }
         }
-      }
+        return changed ? next : prev;
+      });
 
       const savedSummaryModel = localStorage.getItem('dc_summary_model');
-      if (savedSummaryModel) {
-        const isSummaryKnownFree = FREE_MODELS.some((m) => m.id === savedSummaryModel);
-        const isSummaryKnownCustom = savedCustomModels.some(
-          (cm) => cm.slug === savedSummaryModel
-        );
-        if (!isSummaryKnownFree && !isSummaryKnownCustom) {
-          setSummaryModel(FREE_MODELS[1].id);
+      if (savedSummaryModel && !isKnownModel(savedSummaryModel)) {
+        setSummaryModel(FREE_MODELS[1].id);
+      }
+
+      let allPersonas = await db.personas.orderBy('createdAt').toArray();
+      if (allPersonas.length > 0) {
+        const defaults = allPersonas.filter((p) => p.isDefault);
+        if (defaults.length !== 1) {
+          const keeperId = (defaults[0] || allPersonas[0]).id;
+          for (const p of allPersonas) {
+            if (p.id !== undefined) {
+              const shouldBeDefault = p.id === keeperId;
+              if (Boolean(p.isDefault) !== shouldBeDefault) {
+                await db.personas.update(p.id, { isDefault: shouldBeDefault });
+              }
+            }
+          }
+          allPersonas = await db.personas.orderBy('createdAt').toArray();
         }
       }
+      setPersonas(allPersonas);
+      setPersonasLoaded(true);
+
+      const resolvedDefaultPersona =
+        allPersonas.find((p) => p.isDefault) || allPersonas[0] || null;
 
       let allChars = await db.characters.orderBy('createdAt').toArray();
       if (allChars.length === 0) {
-        const newId = await db.characters.add({ ...DEFAULT_CHARACTER, createdAt: Date.now() });
+        const newId = await db.characters.add({
+          ...DEFAULT_CHARACTER,
+          ...(resolvedDefaultPersona?.id !== undefined
+            ? { personaId: resolvedDefaultPersona.id }
+            : {}),
+          createdAt: Date.now(),
+        });
         await db.messages.add({
           characterId: newId,
           role: 'assistant',
@@ -640,6 +1223,18 @@ export default function App() {
       const savedCharId = Number(localStorage.getItem('dc_active_char_id'));
       const found = allChars.find((c) => c.id === savedCharId);
       setActiveCharId(found?.id ?? allChars[0].id ?? null);
+
+      if (allPersonas.length === 0) {
+        setEditingPersonaId(null);
+        setPersonaFormName('');
+        setPersonaFormGender('Female');
+        setPersonaFormAppearance('');
+        setPersonaFormPersonality('');
+        setPersonaFormIsDefault(true);
+        setPersonaFormError('');
+        setIsPersonaOnboardingRequired(true);
+        setIsPersonaModalOpen(true);
+      }
     };
     initDb();
   }, []);
@@ -666,6 +1261,13 @@ export default function App() {
   }, [messages, streamingReply, isLoading, suggestions]);
 
   // --- Custom Model CRUD ---
+  const assignModelToStyle = (styleId: ChatStyleId, slug: string) => {
+    setStyleConfigs((prev) => ({
+      ...prev,
+      [styleId]: { ...prev[styleId], model: slug },
+    }));
+  };
+
   const handleAddCustomModel = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setModelManagerError('');
@@ -679,9 +1281,7 @@ export default function App() {
     }
 
     if (FREE_MODELS.some((m) => m.id === trimmedSlug)) {
-      setModel(trimmedSlug);
-      setNewModelSlug('');
-      setNewModelLabel('');
+      setModelManagerError('This built-in model is already available in the dropdowns below.');
       return;
     }
 
@@ -691,10 +1291,11 @@ export default function App() {
         await db.customModels.update(existing.id, { label: trimmedLabel });
         const refreshed = await db.customModels.orderBy('createdAt').toArray();
         setCustomModels(refreshed);
+        setNewModelSlug('');
+        setNewModelLabel('');
+      } else {
+        setModelManagerError('This custom model is already in your saved list.');
       }
-      setModel(trimmedSlug);
-      setNewModelSlug('');
-      setNewModelLabel('');
       return;
     }
 
@@ -707,7 +1308,6 @@ export default function App() {
       await db.customModels.add(entry);
       const refreshed = await db.customModels.orderBy('createdAt').toArray();
       setCustomModels(refreshed);
-      setModel(trimmedSlug);
       setNewModelSlug('');
       setNewModelLabel('');
     } catch (err: any) {
@@ -721,9 +1321,16 @@ export default function App() {
     const refreshed = await db.customModels.orderBy('createdAt').toArray();
     setCustomModels(refreshed);
 
-    if (model === target.slug) {
-      setModel(FREE_MODELS[0].id);
-    }
+    setStyleConfigs((prev) => {
+      const next = { ...prev };
+      for (const id of CHAT_STYLE_IDS) {
+        if (next[id].model === target.slug) {
+          next[id] = { ...next[id], model: FREE_MODELS[0].id };
+        }
+      }
+      return next;
+    });
+
     if (summaryModel === target.slug) {
       setSummaryModel(FREE_MODELS[1].id);
     }
@@ -759,7 +1366,8 @@ export default function App() {
     if (journalUpdatingCharIdRef.current === char.id) return;
 
     const charId = char.id;
-    const activeSummaryModel = summaryModel.trim() || model;
+    const charStyleModel = styleConfigs[resolveChatStyle(char.chatStyle)].model;
+    const activeSummaryModel = summaryModel.trim() || charStyleModel;
     const baselineHistory = (char.history || '').trim();
     const existingJournal = forceFull ? baselineHistory : (char.journal || baselineHistory).trim();
     const lastSummarizedId = forceFull ? 0 : char.journalLastMessageId || 0;
@@ -788,9 +1396,16 @@ export default function App() {
       setJournalStatus(`Updating story journal via ${activeSummaryModel}...`);
     }
 
+    const charPersona: UserPersona =
+      (char.personaId !== undefined
+        ? personas.find((p) => p.id === char.personaId)
+        : undefined) ||
+      defaultPersona ||
+      FALLBACK_EMPTY_PERSONA;
+
     const formattedTranscript = targetMessages
       .map((m) => {
-        const speaker = m.role === 'user' ? userPersona.name : char.name;
+        const speaker = m.role === 'user' ? charPersona.name : char.name;
         if (m.type === 'thought') {
           return MODEL_PROMPTS.formatPastInnerThought(char.name, m.content);
         }
@@ -800,7 +1415,7 @@ export default function App() {
 
     const journalSystemInstruction = MODEL_PROMPTS.buildJournalSystemInstruction(
       char.name,
-      userPersona.name
+      charPersona.name
     );
     const userPromptContent = MODEL_PROMPTS.buildJournalUserPrompt(
       existingJournal,
@@ -818,6 +1433,7 @@ export default function App() {
         },
         body: JSON.stringify({
           model: activeSummaryModel,
+          session_id: getOrCreateCharacterJournalSessionId(charId),
           stream: false,
           temperature: 0.4,
           max_tokens: JOURNAL_MAX_TOKENS,
@@ -829,11 +1445,11 @@ export default function App() {
       });
 
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
+        const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
         throw new Error(errData.error?.message || `Journal update failed (${response.status})`);
       }
 
-      const data = await response.json();
+      const data = (await response.json()) as OpenRouterChatCompletionResponse;
       const choice = data.choices?.[0];
       const messageObj = choice?.message;
       const updatedNarrative =
@@ -845,7 +1461,7 @@ export default function App() {
             ? ' The model hit its token limit during reasoning before writing final output.'
             : ' The model returned an empty response.';
         throw new Error(
-          `No journal text returned by ${activeSummaryModel}.${reasonHint} Try selecting a different Summary Model in Settings or API & Models.`
+          `No journal text returned by ${activeSummaryModel}.${reasonHint} Try selecting a different Summary Model in Settings or Models.`
         );
       }
 
@@ -908,7 +1524,8 @@ export default function App() {
   // --- Generate 2 Persona-Tailored Suggested Replies ---
   const fetchSuggestedReplies = async (
     char: CharacterProfile,
-    history: ChatMessage[]
+    history: ChatMessage[],
+    storyModel: string
   ) => {
     if (!suggestionsEnabled || !apiKey.trim()) return;
 
@@ -919,18 +1536,45 @@ export default function App() {
     setIsGeneratingSuggestions(true);
     setSuggestions([]);
 
+    const charPersona: UserPersona =
+      (char.personaId !== undefined
+        ? personas.find((p) => p.id === char.personaId)
+        : undefined) ||
+      defaultPersona ||
+      FALLBACK_EMPTY_PERSONA;
+
     const recentMessages = history
       .filter((m) => m.type !== 'thought')
-      .slice(-8)
+      .slice(-3)
       .map((m) => ({
-        role: m.role,
+        speaker: m.role === 'user' ? charPersona.name : char.name,
         content: m.content,
       }));
 
-    const suggestionInstruction = MODEL_PROMPTS.buildSuggestedRepliesSystemPrompt(
-      char,
-      userPersona
-    );
+    const charStyleId = resolveChatStyle(char.chatStyle);
+    const activeStyleConfig = styleConfigs[charStyleId];
+    const activeSetting = resolveCharacterSetting(char, customSettingPresets);
+
+    const userContent: ChatApiContent = promptCachingEnabled
+      ? MODEL_PROMPTS.buildSuggestedRepliesUserPromptParts(
+          charStyleId,
+          activeStyleConfig.prompt,
+          activeSetting,
+          char,
+          charPersona,
+          recentMessages
+        )
+      : MODEL_PROMPTS.buildSuggestedRepliesUserPrompt(
+          charStyleId,
+          activeStyleConfig.prompt,
+          activeSetting,
+          char,
+          charPersona,
+          recentMessages
+        );
+
+    const sessionId =
+      char.id !== undefined ? getOrCreateCharacterSessionId(char.id) : undefined;
 
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -943,17 +1587,14 @@ export default function App() {
           'X-Title': 'Dark Chat',
         },
         body: JSON.stringify({
-          model,
+          model: storyModel,
+          ...(sessionId ? { session_id: sessionId } : {}),
           stream: false,
-          temperature: 0.9,
-          max_tokens: 1200,
+          temperature: 0.6,
+          max_tokens: 2400,
           messages: [
-            { role: 'system', content: suggestionInstruction },
-            ...recentMessages,
-            {
-              role: 'user',
-              content: MODEL_PROMPTS.buildSuggestedRepliesUserTrigger(userPersona.name),
-            },
+            { role: 'system', content: MODEL_PROMPTS.SUGGESTED_REPLIES_SYSTEM_PROMPT },
+            { role: 'user', content: userContent },
           ],
         }),
       });
@@ -964,20 +1605,39 @@ export default function App() {
         return;
       }
 
-      const data = await response.json();
-      const messageObj = data.choices?.[0]?.message;
+      if (response.status === 204) {
+        console.warn('Suggested replies received HTTP 204 No Content from OpenRouter.');
+        return;
+      }
+
+      const rawResponseText = await response.text();
+      if (!rawResponseText.trim()) {
+        console.warn('Suggested replies returned an empty response body.');
+        return;
+      }
+
+      const data = JSON.parse(rawResponseText) as OpenRouterChatCompletionResponse;
+      const choice = data.choices?.[0];
+      const messageObj = choice?.message;
       const primaryContent =
         typeof messageObj?.content === 'string' ? messageObj.content : '';
       const fallbackReasoning =
         typeof messageObj?.reasoning === 'string' ? messageObj.reasoning : '';
 
       let parsed = parseSuggestionsResponse(primaryContent);
-      if (parsed.length < 2 && fallbackReasoning) {
+      if (parsed.length === 0 && fallbackReasoning) {
         parsed = parseSuggestionsResponse(fallbackReasoning);
       }
 
-      if (!controller.signal.aborted && parsed.length > 0) {
-        setSuggestions(parsed);
+      if (parsed.length === 0) {
+        console.warn(
+          'Suggested replies yielded no valid <option1>/<option2> tags.',
+          { finishReason: choice?.finish_reason, hasContent: Boolean(primaryContent) }
+        );
+      }
+
+      if (!controller.signal.aborted) {
+        setSuggestions(parsed.length >= 1 ? parsed : []);
       }
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
@@ -995,8 +1655,13 @@ export default function App() {
     const rawText = typeof overrideText === 'string' ? overrideText : input;
     if (!rawText.trim() || isLoading || !activeChar || activeCharId === null) return;
 
+    if (personasLoaded && personas.length === 0) {
+      openNewPersonaForm({ onboarding: true });
+      return;
+    }
+
     if (!apiKey.trim()) {
-      setError('Please enter your OpenRouter API key first (Menu → API KEY).');
+      setError('Please enter your OpenRouter API key first (Menu → Models).');
       setIsApiModalOpen(true);
       return;
     }
@@ -1009,6 +1674,10 @@ export default function App() {
     const trimmed = rawText.trim();
     const isThought = trimmed.toLowerCase().startsWith('/i');
     const thoughtFocus = isThought ? trimmed.replace(/^\/i\s*/i, '').trim() : '';
+
+    const charStyleId = resolveChatStyle(activeChar.chatStyle);
+    const activeStyleConfig = styleConfigs[charStyleId];
+    const activeChatModel = activeStyleConfig.model || FREE_MODELS[0].id;
 
     // Immediately show the loading response bubble and clear the input
     setInput('');
@@ -1032,15 +1701,28 @@ export default function App() {
     }
 
     const windowedMessages = getSlidingContextMessages(updatedHistory);
+    const activeSetting = resolveCharacterSetting(activeChar, customSettingPresets);
 
-    const apiMessages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
+    const systemContent: ChatApiContent = promptCachingEnabled
+      ? MODEL_PROMPTS.buildMainChatSystemPromptParts(
+          charStyleId,
+          activeStyleConfig.prompt,
+          activeSetting,
+          activeChar,
+          activeChatPersona
+        )
+      : MODEL_PROMPTS.buildMainChatSystemPrompt(
+          charStyleId,
+          activeStyleConfig.prompt,
+          activeSetting,
+          activeChar,
+          activeChatPersona
+        );
+
+    const apiMessages: { role: 'system' | 'user' | 'assistant'; content: ChatApiContent }[] = [
       {
         role: 'system',
-        content: MODEL_PROMPTS.buildMainChatSystemPrompt(
-          customInstructions,
-          activeChar,
-          userPersona
-        ),
+        content: systemContent,
       },
       ...windowedMessages.map((m) => ({
         role: m.role,
@@ -1056,11 +1738,13 @@ export default function App() {
         role: 'user',
         content: MODEL_PROMPTS.buildInnerThoughtDirection(
           activeChar.name,
-          userPersona.name,
+          activeChatPersona.name,
           thoughtFocus
         ),
       });
     }
+
+    const sessionId = getOrCreateCharacterSessionId(activeCharId);
 
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -1072,7 +1756,8 @@ export default function App() {
           'X-Title': 'Dark Chat',
         },
         body: JSON.stringify({
-          model,
+          model: activeChatModel,
+          session_id: sessionId,
           stream: true,
           temperature: 0.85,
           messages: apiMessages,
@@ -1080,7 +1765,7 @@ export default function App() {
       });
 
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
+        const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
         throw new Error(errData.error?.message || `API Error: ${response.status}`);
       }
 
@@ -1107,7 +1792,7 @@ export default function App() {
             if (!dataStr || dataStr === '[DONE]') continue;
 
             try {
-              const parsed = JSON.parse(dataStr);
+              const parsed = JSON.parse(dataStr) as OpenRouterChatCompletionResponse;
               const token = parsed.choices?.[0]?.delta?.content;
               if (typeof token === 'string' && token.length > 0) {
                 fullText += token;
@@ -1125,7 +1810,7 @@ export default function App() {
           const dataStr = remaining.slice(5).trim();
           if (dataStr && dataStr !== '[DONE]') {
             try {
-              const parsed = JSON.parse(dataStr);
+              const parsed = JSON.parse(dataStr) as OpenRouterChatCompletionResponse;
               const token = parsed.choices?.[0]?.delta?.content;
               if (typeof token === 'string' && token.length > 0) {
                 fullText += token;
@@ -1164,7 +1849,7 @@ export default function App() {
         }
 
         if (!isThought && suggestionsEnabled) {
-          fetchSuggestedReplies(activeChar, finalHistory);
+          fetchSuggestedReplies(activeChar, finalHistory, activeChatModel);
         }
       }
     } catch (err: any) {
@@ -1187,56 +1872,399 @@ export default function App() {
     }
   };
 
-  // --- Character CRUD ---
+  // --- Character & Setting Preset CRUD ---
+  const resetPresetCreatorState = () => {
+    setIsPresetCreatorOpen(false);
+    setNewPresetName('');
+    setNewPresetDescription('');
+    setPresetCreatorError('');
+  };
+
+  // --- User Persona CRUD ---
+  const refreshPersonasState = async () => {
+    const updated = await db.personas.orderBy('createdAt').toArray();
+    setPersonas(updated);
+    return updated;
+  };
+
+  const openNewPersonaForm = (options?: { onboarding?: boolean; returnToChar?: boolean }) => {
+    const onboarding = Boolean(options?.onboarding);
+    const returnToChar = Boolean(options?.returnToChar);
+    setEditingPersonaId(null);
+    setPersonaFormName('');
+    setPersonaFormGender('Female');
+    setPersonaFormAppearance('');
+    setPersonaFormPersonality('');
+    setPersonaFormIsDefault(personas.length === 0);
+    setPersonaFormError('');
+    setIsPersonaOnboardingRequired(onboarding);
+    setPersonaReturnToCharModal(returnToChar);
+    if (returnToChar) {
+      setIsCharModalOpen(false);
+    }
+    setIsPersonaModalOpen(true);
+    setIsMenuOpen(false);
+    setIsDrawerOpen(false);
+  };
+
+  const openEditPersonaForm = (persona: UserPersona) => {
+    setEditingPersonaId(persona.id ?? null);
+    setPersonaFormName(persona.name);
+    setPersonaFormGender(persona.gender || 'Female');
+    setPersonaFormAppearance(persona.appearance || '');
+    setPersonaFormPersonality(persona.personality || '');
+    setPersonaFormIsDefault(Boolean(persona.isDefault) || personas.length <= 1);
+    setPersonaFormError('');
+    setIsPersonaOnboardingRequired(false);
+    setPersonaReturnToCharModal(false);
+  };
+
+  const openPersonaManagerModal = () => {
+    const target = activeChatPersona.id !== undefined ? activeChatPersona : defaultPersona;
+    if (target && target.id !== undefined) {
+      openEditPersonaForm(target);
+    } else {
+      openNewPersonaForm({ onboarding: personas.length === 0 });
+    }
+    setIsPersonaModalOpen(true);
+    setIsMenuOpen(false);
+    setIsDrawerOpen(false);
+  };
+
+  const handleSavePersona = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = personaFormName.trim();
+    if (!cleanName) {
+      setPersonaFormError('Name is required.');
+      return;
+    }
+    setPersonaFormError('');
+
+    const cleanAppearance = personaFormAppearance.trim();
+    const cleanPersonality = personaFormPersonality.trim();
+    const allExisting = await db.personas.orderBy('createdAt').toArray();
+
+    let savedPersonaId: number | undefined;
+
+    if (editingPersonaId === null) {
+      const makeDefault = allExisting.length === 0 || personaFormIsDefault;
+      if (makeDefault) {
+        for (const p of allExisting) {
+          if (p.id !== undefined && p.isDefault) {
+            await db.personas.update(p.id, { isDefault: false });
+          }
+        }
+      }
+      savedPersonaId = (await db.personas.add({
+        name: cleanName,
+        gender: personaFormGender,
+        appearance: cleanAppearance,
+        personality: cleanPersonality,
+        isDefault: makeDefault,
+        createdAt: Date.now(),
+      })) as number;
+    } else {
+      savedPersonaId = editingPersonaId;
+      const otherPersonas = allExisting.filter((p) => p.id !== editingPersonaId);
+      // Enforce that there is always exactly one default persona
+      const makeDefault = otherPersonas.length === 0 || personaFormIsDefault;
+      if (makeDefault) {
+        for (const p of otherPersonas) {
+          if (p.id !== undefined && p.isDefault) {
+            await db.personas.update(p.id, { isDefault: false });
+          }
+        }
+      } else if (!otherPersonas.some((p) => p.isDefault)) {
+        const fallbackOther = otherPersonas[0];
+        if (fallbackOther?.id !== undefined) {
+          await db.personas.update(fallbackOther.id, { isDefault: true });
+        }
+      }
+
+      await db.personas.update(editingPersonaId, {
+        name: cleanName,
+        gender: personaFormGender,
+        appearance: cleanAppearance,
+        personality: cleanPersonality,
+        isDefault: makeDefault,
+      });
+    }
+
+    await refreshPersonasState();
+    setIsPersonaOnboardingRequired(false);
+
+    if (personaReturnToCharModal) {
+      setPersonaReturnToCharModal(false);
+      setIsPersonaModalOpen(false);
+      if (savedPersonaId !== undefined) {
+        setEditPersonaId(savedPersonaId);
+      }
+      setIsCharModalOpen(true);
+      return;
+    }
+
+    setIsPersonaModalOpen(false);
+  };
+
+  const handleSetDefaultPersona = async (targetPersona: UserPersona) => {
+    if (targetPersona.id === undefined) return;
+    const allExisting = await db.personas.orderBy('createdAt').toArray();
+    for (const p of allExisting) {
+      if (p.id !== undefined) {
+        const shouldBeDefault = p.id === targetPersona.id;
+        if (Boolean(p.isDefault) !== shouldBeDefault) {
+          await db.personas.update(p.id, { isDefault: shouldBeDefault });
+        }
+      }
+    }
+    await refreshPersonasState();
+    if (editingPersonaId === targetPersona.id) {
+      setPersonaFormIsDefault(true);
+    }
+  };
+
+  const performDeletePersona = async (targetPersona: UserPersona) => {
+    if (targetPersona.id === undefined) return;
+    await db.personas.delete(targetPersona.id);
+    let remaining = await db.personas.orderBy('createdAt').toArray();
+
+    let nextDefault = remaining.find((p) => p.isDefault);
+    if (!nextDefault && remaining.length > 0 && remaining[0].id !== undefined) {
+      await db.personas.update(remaining[0].id, { isDefault: true });
+      remaining = await db.personas.orderBy('createdAt').toArray();
+      nextDefault = remaining.find((p) => p.isDefault) || remaining[0];
+    }
+
+    const allChars = await db.characters.toArray();
+    for (const char of allChars) {
+      if (char.id !== undefined && char.personaId === targetPersona.id) {
+        await db.characters.update(char.id, {
+          personaId: nextDefault?.id,
+        });
+      }
+    }
+
+    await refreshPersonasState();
+    await refreshCharactersState();
+
+    if (editingPersonaId === targetPersona.id) {
+      if (remaining[0]) {
+        openEditPersonaForm(remaining[0]);
+      } else {
+        openNewPersonaForm({ onboarding: true });
+      }
+    }
+  };
+
+  const handleDeletePersona = (targetPersona: UserPersona) => {
+    if (targetPersona.id === undefined) return;
+    if (personas.length <= 1) {
+      setPersonaFormError('You must keep at least one persona.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'Delete Persona',
+      message: `Delete persona "${targetPersona.name}"? Characters using it will switch to your default persona.`,
+      confirmLabel: 'Delete',
+      onConfirm: () => performDeletePersona(targetPersona),
+    });
+  };
+
+  const closePersonaModal = () => {
+    if (isPersonaOnboardingRequired && personas.length === 0) return;
+    setIsPersonaModalOpen(false);
+    if (personaReturnToCharModal) {
+      setPersonaReturnToCharModal(false);
+      setIsCharModalOpen(true);
+    }
+  };
+
   const openEditCharacterModal = (char: CharacterProfile) => {
+    const resolvedSetting = resolveCharacterSetting(char, customSettingPresets);
+    const resolvedPersonaId =
+      char.personaId !== undefined && personas.some((p) => p.id === char.personaId)
+        ? char.personaId
+        : defaultPersona?.id;
     setEditingCharId(char.id ?? null);
     setEditName(char.name);
     setEditGender(char.gender || 'Male');
-    setEditPersonality(char.personality);
     setEditAppearance(char.appearance);
-    setEditSetting(char.setting);
+    setEditPersonality(char.personality);
     setEditHistory(char.history || '');
+    setEditSettingPresetId(resolvedSetting.id);
+    setEditSetting(resolvedSetting.description);
     setEditGreeting(char.greeting);
+    setEditMemories(normalizeMemories(char.memories, char as unknown as Record<string, unknown>));
+    setEditChatStyle(resolveChatStyle(char.chatStyle));
+    setEditPersonaId(resolvedPersonaId);
+    resetPresetCreatorState();
     setIsCharModalOpen(true);
     setIsMenuOpen(false);
     setIsDrawerOpen(false);
   };
 
   const openNewCharacterModal = () => {
+    const defaultSetting = MODEL_PROMPTS.SETTING_PRESETS[0];
     setEditingCharId(null);
     setEditName('');
     setEditGender('Male');
-    setEditPersonality('');
     setEditAppearance('');
-    setEditSetting('');
+    setEditPersonality('');
     setEditHistory('');
+    setEditSettingPresetId(defaultSetting.id);
+    setEditSetting(defaultSetting.description);
     setEditGreeting('');
+    setEditMemories(['', '', '']);
+    setEditChatStyle(DEFAULT_CHAT_STYLE);
+    setEditPersonaId(defaultPersona?.id);
+    resetPresetCreatorState();
     setIsCharModalOpen(true);
     setIsMenuOpen(false);
     setIsDrawerOpen(false);
   };
 
+  const handleSelectSettingPreset = (presetId: string) => {
+    setEditSettingPresetId(presetId);
+    if (!presetId) return;
+    const matched = getAllSettingPresets(customSettingPresets).find((p) => p.id === presetId);
+    if (matched) {
+      setEditSetting(matched.description);
+    }
+  };
+
+  const handleOpenPresetCreator = (mode: 'new' | 'clone') => {
+    setPresetCreatorError('');
+    if (mode === 'clone') {
+      const allPresets = getAllSettingPresets(customSettingPresets);
+      const currentPreset = allPresets.find((p) => p.id === editSettingPresetId);
+      setPresetCreatorTitle('Save as Custom Setting Preset');
+      setNewPresetName(currentPreset ? `${currentPreset.name} (Custom)` : 'Custom World');
+      setNewPresetDescription(editSetting.trim() || currentPreset?.description || '');
+    } else {
+      setPresetCreatorTitle('Create New Setting Preset');
+      setNewPresetName('');
+      setNewPresetDescription('');
+    }
+    setIsPresetCreatorOpen(true);
+  };
+
+  const handleSaveCustomSettingPreset = () => {
+    const cleanName = newPresetName.trim();
+    const cleanDesc = newPresetDescription.trim();
+    if (!cleanName) {
+      setPresetCreatorError('Please enter a preset name.');
+      return;
+    }
+    if (!cleanDesc) {
+      setPresetCreatorError('Please enter a world setting description.');
+      return;
+    }
+
+    const newPreset: SettingPreset = {
+      id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      description: cleanDesc,
+      isCustom: true,
+    };
+
+    setCustomSettingPresets((prev) => [...prev, newPreset]);
+    setEditSettingPresetId(newPreset.id);
+    setEditSetting(newPreset.description);
+    resetPresetCreatorState();
+  };
+
+  const handleUpdateSelectedCustomPreset = async () => {
+    const target = customSettingPresets.find((p) => p.id === editSettingPresetId);
+    const trimmedDesc = editSetting.trim();
+    if (!target || !trimmedDesc) return;
+
+    setCustomSettingPresets((prev) =>
+      prev.map((p) => (p.id === target.id ? { ...p, description: trimmedDesc } : p))
+    );
+
+    const affectedChars = characters.filter(
+      (c) => c.settingPresetId === target.id && c.id !== undefined
+    );
+    for (const char of affectedChars) {
+      await db.characters.update(char.id!, { setting: trimmedDesc });
+    }
+    if (affectedChars.length > 0) {
+      await refreshCharactersState();
+    }
+  };
+
+  const handleDeleteSelectedCustomPreset = () => {
+    const target = customSettingPresets.find((p) => p.id === editSettingPresetId);
+    if (!target) return;
+    setConfirmDialog({
+      title: 'Delete Setting Preset',
+      message: `Delete custom setting preset "${target.name}"?`,
+      confirmLabel: 'Delete',
+      onConfirm: () => {
+        setCustomSettingPresets((prev) => prev.filter((p) => p.id !== target.id));
+        setEditSettingPresetId('');
+        setEditSetting(target.description);
+      },
+    });
+  };
+
   const handleSaveCharacter = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = editName.trim() || 'Unnamed Character';
-    const cleanPersonality = editPersonality.trim();
     const cleanAppearance = editAppearance.trim();
-    const cleanSetting = editSetting.trim();
+    const cleanPersonality = editPersonality.trim();
     const cleanHistory = editHistory.trim();
     const cleanGreeting = editGreeting.trim();
 
+    const allPresets = getAllSettingPresets(customSettingPresets);
+    const selectedPreset = editSettingPresetId
+      ? allPresets.find((p) => p.id === editSettingPresetId)
+      : undefined;
+    const rawSettingInput = editSetting.trim();
+
+    let resolvedSettingPresetId = '';
+    let resolvedSettingText = rawSettingInput;
+
+    if (selectedPreset) {
+      if (!rawSettingInput || rawSettingInput === selectedPreset.description.trim()) {
+        resolvedSettingPresetId = selectedPreset.id;
+        resolvedSettingText = selectedPreset.description;
+      } else {
+        resolvedSettingPresetId = '';
+        resolvedSettingText = rawSettingInput;
+      }
+    } else if (!rawSettingInput) {
+      const defaultPreset = MODEL_PROMPTS.SETTING_PRESETS[0];
+      resolvedSettingPresetId = defaultPreset.id;
+      resolvedSettingText = defaultPreset.description;
+    }
+
+    const cleanMemories: [string, string, string] = [
+      editMemories[0].trim(),
+      editMemories[1].trim(),
+      editMemories[2].trim(),
+    ];
+
+    const resolvedPersonaId =
+      editPersonaId !== undefined && personas.some((p) => p.id === editPersonaId)
+        ? editPersonaId
+        : defaultPersona?.id;
+
     if (editingCharId === null) {
-      // Create new character only when user explicitly saves
       const newChar: Omit<CharacterProfile, 'id'> = {
         name: cleanName,
         gender: editGender,
-        personality: cleanPersonality,
         appearance: cleanAppearance,
-        setting: cleanSetting,
+        personality: cleanPersonality,
+        setting: resolvedSettingText,
+        settingPresetId: resolvedSettingPresetId,
         history: cleanHistory,
+        memories: cleanMemories,
         journal: cleanHistory,
         journalLastMessageId: 0,
         greeting: cleanGreeting,
+        chatStyle: editChatStyle,
+        ...(resolvedPersonaId !== undefined ? { personaId: resolvedPersonaId } : {}),
         createdAt: Date.now(),
       };
       const newId = await db.characters.add(newChar);
@@ -1260,22 +2288,24 @@ export default function App() {
     const prevHistory = (existingChar?.history || '').trim();
     const prevJournal = (existingChar?.journal || '').trim();
 
-    // Seed or update the journal if it hasn't diverged from the character's initial history yet
     const shouldSyncJournalWithHistory =
       !prevJournal || prevJournal === prevHistory;
 
     await db.characters.update(editingCharId, {
       name: cleanName,
       gender: editGender,
-      personality: cleanPersonality,
       appearance: cleanAppearance,
-      setting: cleanSetting,
+      personality: cleanPersonality,
+      setting: resolvedSettingText,
+      settingPresetId: resolvedSettingPresetId,
       history: cleanHistory,
+      memories: cleanMemories,
       ...(shouldSyncJournalWithHistory ? { journal: cleanHistory } : {}),
       greeting: cleanGreeting,
+      chatStyle: editChatStyle,
+      personaId: resolvedPersonaId,
     });
 
-    // If the chat hasn't progressed past the single opening greeting, update it in place
     const charMessages = await db.messages
       .where('characterId')
       .equals(editingCharId)
@@ -1313,24 +2343,13 @@ export default function App() {
     setIsCharModalOpen(false);
   };
 
-  const handleResetChat = async () => {
-    if (editingCharId === null) return;
-    const targetChar = characters.find((c) => c.id === editingCharId);
-    if (!targetChar) return;
-
-    if (
-      !confirm(
-        `Reset conversation and Story Journal with ${targetChar.name} back to their opening greeting and initial history?`
-      )
-    ) {
-      return;
-    }
+  const performResetChat = async (charId: number, targetChar: CharacterProfile) => {
     suggestionAbortRef.current?.abort();
     setSuggestions([]);
-    await db.messages.where('characterId').equals(editingCharId).delete();
+    await db.messages.where('characterId').equals(charId).delete();
 
     const restoredHistory = editHistory.trim();
-    await db.characters.update(editingCharId, {
+    await db.characters.update(charId, {
       history: restoredHistory,
       journal: restoredHistory,
       journalLastMessageId: 0,
@@ -1340,7 +2359,7 @@ export default function App() {
     const greetingText = editGreeting.trim() || targetChar.greeting;
     if (greetingText) {
       await db.messages.add({
-        characterId: editingCharId,
+        characterId: charId,
         role: 'assistant',
         type: 'normal',
         content: greetingText,
@@ -1349,32 +2368,65 @@ export default function App() {
     }
     const updatedChars = await db.characters.orderBy('createdAt').toArray();
     setCharacters(updatedChars);
-    if (activeCharId === editingCharId) {
+    if (activeCharId === charId) {
       setJournalDraft(restoredHistory);
       const refreshed = await db.messages
         .where('characterId')
-        .equals(editingCharId)
+        .equals(charId)
         .sortBy('timestamp');
       setMessages(refreshed);
     }
     setIsCharModalOpen(false);
   };
 
-  const handleDeleteCharacter = async (charId: number) => {
-    if (characters.length <= 1) {
-      alert('You must keep at least one character profile.');
-      return;
+  const handleResetChat = () => {
+    if (editingCharId === null) return;
+    const targetChar = characters.find((c) => c.id === editingCharId);
+    if (!targetChar) return;
+    const charId = editingCharId;
+
+    setConfirmDialog({
+      title: 'Reset Chat & Journal',
+      message: `Reset conversation and Story Journal with ${targetChar.name} back to their opening scene and initial history?`,
+      confirmLabel: 'Reset',
+      onConfirm: () => performResetChat(charId, targetChar),
+    });
+  };
+
+  const performDeleteCharacter = async (charId: number) => {
+    if (activeCharId === charId) {
+      suggestionAbortRef.current?.abort();
+      setSuggestions([]);
+      setIsGeneratingSuggestions(false);
     }
-    const target = characters.find((c) => c.id === charId);
-    if (!confirm(`Delete "${target?.name}" and all their chat history?`)) return;
 
     await db.messages.where('characterId').equals(charId).delete();
     await db.characters.delete(charId);
+    localStorage.removeItem(`dc_session_id_${charId}`);
+    localStorage.removeItem(`dc_journal_session_id_${charId}`);
+
     const remaining = await db.characters.orderBy('createdAt').toArray();
     setCharacters(remaining);
     if (activeCharId === charId) {
       setActiveCharId(remaining[0]?.id ?? null);
     }
+    if (editingCharId === charId) {
+      setIsCharModalOpen(false);
+    }
+  };
+
+  const handleDeleteCharacter = (charId: number) => {
+    if (characters.length <= 1) {
+      setError('You must keep at least one character profile.');
+      return;
+    }
+    const target = characters.find((c) => c.id === charId);
+    setConfirmDialog({
+      title: 'Delete Character',
+      message: `Delete "${target?.name || 'this character'}" and all their chat history?`,
+      confirmLabel: 'Delete',
+      onConfirm: () => performDeleteCharacter(charId),
+    });
   };
 
   // --- Backup Export & Import ---
@@ -1383,19 +2435,24 @@ export default function App() {
     const allChars = await db.characters.toArray();
     const allMsgs = await db.messages.toArray();
     const allCustomModels = await db.customModels.toArray();
+    const allPersonas = await db.personas.orderBy('createdAt').toArray();
     const payload = {
       app: 'Dark Chat',
-      version: 8,
+      version: 11,
       exportedAt: new Date().toISOString(),
-      model,
+      styleConfigs,
       summaryModel,
-      customInstructions,
       suggestionsEnabled,
       contextWindowSize,
       autoJournalEnabled,
-      userPersona,
+      promptCachingEnabled,
+      personas: allPersonas,
+      customSettingPresets,
       customModels: allCustomModels,
-      characters: allChars,
+      characters: allChars.map((c) => ({
+        ...c,
+        memories: normalizeMemories(c.memories),
+      })),
       messages: allMsgs,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1407,29 +2464,9 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    setIsMenuOpen(false);
-    if (!file) return;
-
+  const executeImportBackup = async (data: any, replaceAll: boolean) => {
     try {
-      const text = await file.text();
-      const data = JSON.parse(text);
 
-      if (!Array.isArray(data.characters) || !Array.isArray(data.messages)) {
-        throw new Error('Invalid backup format: missing characters or messages array.');
-      }
-
-      const replaceAll = confirm(
-        'Click OK to REPLACE your entire current library with this backup, or Cancel to MERGE it with your existing characters.'
-      );
-
-      if (typeof data.customInstructions === 'string') {
-        setCustomInstructions(data.customInstructions);
-      } else if (typeof data.globalSystemPrompt === 'string') {
-        setCustomInstructions(data.globalSystemPrompt);
-      }
       if (typeof data.suggestionsEnabled === 'boolean') {
         setSuggestionsEnabled(data.suggestionsEnabled);
       }
@@ -1439,15 +2476,108 @@ export default function App() {
       if (typeof data.autoJournalEnabled === 'boolean') {
         setAutoJournalEnabled(data.autoJournalEnabled);
       }
-      if (data.userPersona) {
-        setUserPersona({ ...DEFAULT_USER_PERSONA, ...data.userPersona });
+      if (typeof data.promptCachingEnabled === 'boolean') {
+        setPromptCachingEnabled(data.promptCachingEnabled);
+      }
+
+      const importedPresets = normalizeCustomSettingPresets(data.customSettingPresets);
+      if (replaceAll) {
+        setCustomSettingPresets(importedPresets);
+      } else if (importedPresets.length > 0) {
+        setCustomSettingPresets((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const merged = [...prev];
+          for (const preset of importedPresets) {
+            if (!existingIds.has(preset.id)) {
+              merged.push(preset);
+              existingIds.add(preset.id);
+            }
+          }
+          return merged;
+        });
       }
 
       if (replaceAll) {
         await db.messages.clear();
         await db.characters.clear();
         await db.customModels.clear();
+        await db.personas.clear();
       }
+
+      const personaIdMap = new Map<number, number>();
+      if (Array.isArray(data.personas)) {
+        const existingPersonasBeforeImport = await db.personas.orderBy('createdAt').toArray();
+        const hasDefaultAlready = existingPersonasBeforeImport.some((p) => p.isDefault);
+
+        for (const rawPersona of data.personas) {
+          if (!rawPersona || typeof rawPersona !== 'object') continue;
+          const cleanName = typeof rawPersona.name === 'string' ? rawPersona.name.trim() : '';
+          if (!cleanName) continue;
+          const oldPersonaId = rawPersona.id;
+          const shouldBeDefault =
+            !hasDefaultAlready &&
+            (Boolean(rawPersona.isDefault) || personaIdMap.size === 0);
+          const newPersonaId = (await db.personas.add({
+            name: cleanName,
+            gender: rawPersona.gender === 'Male' ? 'Male' : 'Female',
+            personality:
+              typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
+            appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+            isDefault: shouldBeDefault,
+            createdAt: rawPersona.createdAt || Date.now(),
+          })) as number;
+          if (typeof oldPersonaId === 'number') {
+            personaIdMap.set(oldPersonaId, newPersonaId);
+          }
+        }
+      } else if (data.userPersona && typeof data.userPersona === 'object') {
+        const cleanName =
+          typeof data.userPersona.name === 'string' ? data.userPersona.name.trim() : '';
+        if (cleanName) {
+          const existingPersonasBeforeImport = await db.personas.orderBy('createdAt').toArray();
+          const alreadyExists = existingPersonasBeforeImport.find(
+            (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+          );
+          if (!alreadyExists) {
+            await db.personas.add({
+              name: cleanName,
+              gender: data.userPersona.gender === 'Male' ? 'Male' : 'Female',
+              personality:
+                typeof data.userPersona.personality === 'string'
+                  ? data.userPersona.personality
+                  : '',
+              appearance:
+                typeof data.userPersona.appearance === 'string'
+                  ? data.userPersona.appearance
+                  : '',
+              isDefault: existingPersonasBeforeImport.length === 0,
+              createdAt: Date.now(),
+            });
+          }
+        }
+      }
+
+      let refreshedPersonas = await db.personas.orderBy('createdAt').toArray();
+      if (refreshedPersonas.length > 0) {
+        const defaultMatches = refreshedPersonas.filter((p) => p.isDefault);
+        if (defaultMatches.length !== 1) {
+          const keeperId = (defaultMatches[0] || refreshedPersonas[0]).id;
+          for (const p of refreshedPersonas) {
+            if (p.id !== undefined) {
+              const shouldBeDefault = p.id === keeperId;
+              if (Boolean(p.isDefault) !== shouldBeDefault) {
+                await db.personas.update(p.id, { isDefault: shouldBeDefault });
+              }
+            }
+          }
+          refreshedPersonas = await db.personas.orderBy('createdAt').toArray();
+        }
+      }
+      setPersonas(refreshedPersonas);
+      setPersonasLoaded(true);
+
+      const importedDefaultPersonaId =
+        (refreshedPersonas.find((p) => p.isDefault) || refreshedPersonas[0])?.id;
 
       if (Array.isArray(data.customModels)) {
         const existingModels = await db.customModels.toArray();
@@ -1488,10 +2618,46 @@ export default function App() {
         }
       };
 
-      if (data.model) {
-        const importedModel = String(data.model).trim();
-        await ensureModelAvailable(importedModel);
-        if (importedModel) setModel(importedModel);
+      if (data.styleConfigs && typeof data.styleConfigs === 'object') {
+        const importedConfigs: Partial<StyleConfigs> = {};
+        for (const id of CHAT_STYLE_IDS) {
+          const entry = data.styleConfigs[id];
+          if (entry && typeof entry === 'object') {
+            const importedSlug = typeof entry.model === 'string' ? entry.model.trim() : '';
+            if (importedSlug) {
+              await ensureModelAvailable(importedSlug);
+            }
+            importedConfigs[id] = {
+              model: importedSlug || styleConfigs[id].model,
+              prompt:
+                typeof entry.prompt === 'string' ? entry.prompt : styleConfigs[id].prompt,
+            };
+          }
+        }
+        setStyleConfigs((prev) => ({ ...prev, ...importedConfigs }));
+      } else {
+        const legacyPrompt =
+          typeof data.customInstructions === 'string'
+            ? data.customInstructions
+            : typeof data.globalSystemPrompt === 'string'
+              ? data.globalSystemPrompt
+              : null;
+        const legacyModel = data.model ? String(data.model).trim() : '';
+        if (legacyModel) {
+          await ensureModelAvailable(legacyModel);
+        }
+        if (legacyPrompt !== null || legacyModel) {
+          setStyleConfigs((prev) => {
+            const next = { ...prev };
+            for (const id of CHAT_STYLE_IDS) {
+              next[id] = {
+                model: legacyModel || next[id].model,
+                prompt: legacyPrompt !== null ? legacyPrompt : next[id].prompt,
+              };
+            }
+            return next;
+          });
+        }
       }
 
       if (data.summaryModel) {
@@ -1503,6 +2669,20 @@ export default function App() {
       const idMap = new Map<number, number>();
       const importedCharMaxNewMsgId = new Map<number, number>();
 
+      const activePresetsPool = replaceAll
+        ? importedPresets
+        : (() => {
+            const existingIds = new Set(customSettingPresets.map((p) => p.id));
+            const merged = [...customSettingPresets];
+            for (const preset of importedPresets) {
+              if (!existingIds.has(preset.id)) {
+                merged.push(preset);
+                existingIds.add(preset.id);
+              }
+            }
+            return merged;
+          })();
+
       for (const rawChar of data.characters) {
         const oldId = rawChar.id;
         const { id: _ignored, ...charWithoutId } = rawChar;
@@ -1511,13 +2691,33 @@ export default function App() {
           typeof charWithoutId.journal === 'string' && charWithoutId.journal.trim()
             ? charWithoutId.journal
             : charHistory;
+        const resolvedImportedSetting = resolveCharacterSetting(
+          {
+            settingPresetId:
+              typeof charWithoutId.settingPresetId === 'string'
+                ? charWithoutId.settingPresetId
+                : undefined,
+            setting: typeof charWithoutId.setting === 'string' ? charWithoutId.setting : '',
+          },
+          activePresetsPool
+        );
+        const importedMemories = normalizeMemories(charWithoutId.memories, charWithoutId);
+        const mappedPersonaId =
+          typeof charWithoutId.personaId === 'number'
+            ? (personaIdMap.get(charWithoutId.personaId) ?? importedDefaultPersonaId)
+            : importedDefaultPersonaId;
+
         const newId = await db.characters.add({
           gender: 'Male',
           personality: '',
           appearance: '',
-          setting: '',
           ...charWithoutId,
+          settingPresetId: resolvedImportedSetting.id,
+          setting: resolvedImportedSetting.description,
+          chatStyle: resolveChatStyle(charWithoutId.chatStyle),
           history: charHistory,
+          memories: importedMemories,
+          ...(mappedPersonaId !== undefined ? { personaId: mappedPersonaId } : {}),
           journal: charJournal,
           journalLastMessageId: 0,
           createdAt: charWithoutId.createdAt || Date.now(),
@@ -1559,6 +2759,40 @@ export default function App() {
       if (refreshedChars.length > 0) {
         setActiveCharId(refreshedChars[0].id ?? null);
       }
+
+      if (refreshedPersonas.length === 0) {
+        openNewPersonaForm({ onboarding: true });
+      } else {
+        setIsPersonaOnboardingRequired(false);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to import JSON backup.');
+    }
+  };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    setIsMenuOpen(false);
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+
+      if (!Array.isArray(data.characters) || !Array.isArray(data.messages)) {
+        throw new Error('Invalid backup format: missing characters or messages array.');
+      }
+
+      setConfirmDialog({
+        title: 'Import JSON Backup',
+        message:
+          'Choose whether to replace your entire current library with this backup, or merge it with your existing characters.',
+        confirmLabel: 'Replace Library',
+        secondaryLabel: 'Merge',
+        onConfirm: () => executeImportBackup(data, true),
+        onSecondary: () => executeImportBackup(data, false),
+      });
     } catch (err: any) {
       setError(err.message || 'Failed to import JSON backup.');
     }
@@ -1602,6 +2836,11 @@ export default function App() {
               <h1 className="font-semibold text-sm text-white truncate">
                 {activeChar?.name || 'Loading...'}
               </h1>
+              {activeChar && (
+                <span className="px-1.5 py-0.5 rounded bg-[#63050b]/60 border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
+                  {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -1673,21 +2912,19 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsPersonaModalOpen(true);
-                      setIsMenuOpen(false);
-                    }}
+                    onClick={openPersonaManagerModal}
                     className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
                   >
-                    <span>My Persona</span>
-                    <span className="text-xs text-[#d5b35e]/80 truncate max-w-[75px]">
-                      {userPersona.name}
+                    <span>My Personas</span>
+                    <span className="text-xs text-[#d5b35e]/80 truncate max-w-[85px]">
+                      {personas.length > 0 ? activeChatPersona.name : 'Create'}
                     </span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => {
+                      setEditingSettingsStyle(activeStyleId);
                       setIsSettingsModalOpen(true);
                       setIsMenuOpen(false);
                     }}
@@ -1705,7 +2942,7 @@ export default function App() {
                     }}
                     className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
                   >
-                    <span>API KEY</span>
+                    <span>Models</span>
                     {!apiKey.trim() && (
                       <span className="text-[10px] px-1.5 py-0.5 bg-[#9d0812]/40 text-[#d5b35e] border border-[#9d0812] rounded">
                         Required
@@ -1752,7 +2989,7 @@ export default function App() {
       )}
 
       {/* Main Chat Transcript */}
-      <main className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-[#000000]">
+      <main className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-[#000000]">
         {messages.map((msg) => {
           const isThought = msg.type === 'thought';
           const isUser = msg.role === 'user';
@@ -1843,20 +3080,20 @@ export default function App() {
 
       {/* Suggested Replies Bar (Above Input Box) */}
       {suggestionsEnabled && (isGeneratingSuggestions || suggestions.length > 0) && !isLoading && (
-        <div className="px-3 sm:px-4 pt-2 pb-1 bg-[#171717] border-t border-[#63050b]/70 shrink-0">
+        <div className="px-3 sm:px-4 py-2 bg-[#171717] border-t border-[#63050b]/70 shrink-0">
           {isGeneratingSuggestions ? (
             <div className="flex items-center gap-2 text-xs text-[#d5b35e]/85 py-1.5">
               <span className="inline-block w-2 h-2 rounded-full bg-[#d5b35e] animate-pulse" />
-              <span>Crafting suggested replies for {userPersona.name}...</span>
+              <span>Crafting suggested replies for {activeChatPersona.name}...</span>
             </div>
           ) : (
-            <div className="flex flex-col sm:flex-row gap-2">
+            <div className="flex flex-col md:flex-row md:items-stretch gap-2">
               {suggestions.map((suggestion, idx) => (
                 <button
                   key={idx}
                   type="button"
                   onClick={() => sendMessage(suggestion)}
-                  className="flex-1 text-left px-3 py-2 rounded-xl bg-[#000000] hover:bg-[#63050b]/35 border border-[#d5b35e]/30 hover:border-[#d5b35e] text-xs text-[#f4efe6] leading-snug transition-colors line-clamp-3"
+                  className="w-full md:w-auto md:flex-1 min-w-0 text-left px-3 py-2.5 rounded-xl bg-[#000000] hover:bg-[#63050b]/35 border border-[#d5b35e]/30 hover:border-[#d5b35e] text-xs text-[#f4efe6] leading-relaxed whitespace-pre-wrap break-words transition-colors"
                 >
                   <FormattedRoleplayText text={suggestion} isUser />
                 </button>
@@ -1913,7 +3150,7 @@ export default function App() {
                 sendMessage();
               }
             }}
-            placeholder={`Reply as ${userPersona.name}... (or tap ✦ /i for thoughts)`}
+            placeholder={`Reply as ${activeChatPersona.name}... (or tap ✦ /i for thoughts)`}
             className={`flex-1 px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
               isInnerThoughtCommand
                 ? 'border-[#d5b35e] text-[#f5e7be]'
@@ -1968,6 +3205,12 @@ export default function App() {
             <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
               {characters.map((char) => {
                 const isSelected = char.id === activeCharId;
+                const charStyleLabel =
+                  MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(char.chatStyle)].label;
+                const charPersonaName =
+                  (char.personaId !== undefined
+                    ? personas.find((p) => p.id === char.personaId)?.name
+                    : undefined) || defaultPersona?.name;
                 return (
                   <div
                     key={char.id}
@@ -1985,9 +3228,15 @@ export default function App() {
                       }}
                       className="flex-1 text-left min-w-0 pr-2"
                     >
-                      <div className="font-medium text-sm truncate text-white">{char.name}</div>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-medium text-sm truncate text-white">{char.name}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#171717] border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
+                          {charStyleLabel}
+                        </span>
+                      </div>
                       <div className="text-xs text-[#d5b35e]/75 truncate mt-0.5">
-                        {char.gender} • {char.personality}
+                        {char.gender}
+                        {charPersonaName ? ` • w/ ${charPersonaName}` : ''} • {char.personality}
                       </div>
                     </button>
 
@@ -2055,7 +3304,7 @@ export default function App() {
                 <span className="font-mono text-[#d5b35e]">
                   {getModelDisplayName(summaryModel, customModels)}
                 </span>{' '}
-                (changeable in API &amp; Models or Settings).
+                (changeable in Models or Settings).
               </p>
             </div>
 
@@ -2076,13 +3325,13 @@ export default function App() {
                 type="button"
                 disabled={isUpdatingJournal || !apiKey.trim() || messages.length === 0}
                 onClick={() => {
-                  if (
-                    confirm(
-                      'Rebuild the entire Story Journal from scratch using the character history and all messages in this chat?'
-                    )
-                  ) {
-                    generateOrUpdateJournal(activeChar, messages, { forceFull: true });
-                  }
+                  setConfirmDialog({
+                    title: 'Rebuild Full Chronicle',
+                    message:
+                      'Rebuild the entire Story Journal from scratch using the character history and all messages in this chat?',
+                    confirmLabel: 'Rebuild',
+                    onConfirm: () => generateOrUpdateJournal(activeChar, messages, { forceFull: true }),
+                  });
                 }}
                 className="px-3.5 py-2 bg-[#171717] hover:bg-[#63050b]/40 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/35 rounded-xl text-xs font-medium transition-colors"
               >
@@ -2181,6 +3430,7 @@ export default function App() {
             onSubmit={handleSaveCharacter}
             className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto"
           >
+            {/* 1. Name */}
             <div>
               <label className="block text-xs font-medium text-[#d5b35e] mb-1">Name</label>
               <input
@@ -2193,6 +3443,7 @@ export default function App() {
               />
             </div>
 
+            {/* 2. Gender */}
             <div>
               <label className="block text-xs font-medium text-[#d5b35e] mb-1">Gender</label>
               <div className="grid grid-cols-2 gap-2">
@@ -2213,17 +3464,7 @@ export default function App() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Personality</label>
-              <textarea
-                rows={3}
-                value={editPersonality}
-                onChange={(e) => setEditPersonality(e.target.value)}
-                placeholder="Traits, demeanor, flaws, speech style..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-            </div>
-
+            {/* 3. Appearance */}
             <div>
               <label className="block text-xs font-medium text-[#d5b35e] mb-1">Appearance</label>
               <textarea
@@ -2235,17 +3476,19 @@ export default function App() {
               />
             </div>
 
+            {/* 4. Personality */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Setting</label>
+              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Personality</label>
               <textarea
-                rows={2}
-                value={editSetting}
-                onChange={(e) => setEditSetting(e.target.value)}
-                placeholder="Where and when the story takes place..."
+                rows={3}
+                value={editPersonality}
+                onChange={(e) => setEditPersonality(e.target.value)}
+                placeholder="Traits, demeanor, flaws, speech style..."
                 className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
               />
             </div>
 
+            {/* 5. History */}
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-xs font-medium text-[#d5b35e]">History</label>
@@ -2262,17 +3505,280 @@ export default function App() {
               />
             </div>
 
+            {/* 6. Setting (World Preset Selector & Custom Preset Creator) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-[#d5b35e]">Setting</label>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPresetCreator('new')}
+                  className="text-[11px] font-medium text-[#d5b35e] hover:text-white transition-colors"
+                >
+                  + Create New Preset
+                </button>
+              </div>
+
+              <select
+                value={editSettingPresetId}
+                onChange={(e) => handleSelectSettingPreset(e.target.value)}
+                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+              >
+                {editSettingPresetId === '' && (
+                  <option value="">Custom (Character-specific)</option>
+                )}
+                <optgroup label="Built-in World Presets">
+                  {MODEL_PROMPTS.SETTING_PRESETS.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.name}
+                    </option>
+                  ))}
+                </optgroup>
+                {customSettingPresets.length > 0 && (
+                  <optgroup label="Custom Presets">
+                    {customSettingPresets.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+
+              <textarea
+                rows={3}
+                value={editSetting}
+                onChange={(e) => setEditSetting(e.target.value)}
+                placeholder="World setting, era, atmosphere, and rules..."
+                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+              />
+
+              {(() => {
+                const selectedCustomPreset = customSettingPresets.find(
+                  (p) => p.id === editSettingPresetId
+                );
+                const isCustomModified =
+                  Boolean(selectedCustomPreset) &&
+                  editSetting.trim() !== (selectedCustomPreset?.description.trim() || '');
+
+                return (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPresetCreator('clone')}
+                      className="px-2.5 py-1 bg-[#171717] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 hover:border-[#d5b35e] rounded-lg text-[11px] font-medium transition-colors"
+                    >
+                      + Save as Custom Preset
+                    </button>
+
+                    {isCustomModified && (
+                      <button
+                        type="button"
+                        onClick={handleUpdateSelectedCustomPreset}
+                        className="px-2.5 py-1 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-[11px] font-medium transition-colors"
+                      >
+                        Save Preset Changes
+                      </button>
+                    )}
+
+                    {selectedCustomPreset && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteSelectedCustomPreset}
+                        className="px-2.5 py-1 bg-[#171717] hover:bg-[#63050b]/60 text-[#f4efe6]/75 hover:text-[#d5b35e] border border-[#63050b] rounded-lg text-[11px] font-medium transition-colors ml-auto"
+                      >
+                        Delete Preset
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {isPresetCreatorOpen && (
+                <div className="p-3 bg-[#171717] border border-[#d5b35e]/45 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#d5b35e]">
+                      {presetCreatorTitle}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetPresetCreatorState}
+                      className="text-xs text-[#d5b35e]/75 hover:text-white"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    placeholder="Preset name (e.g., Gothic Academy, Space Noir)..."
+                    className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-lg text-base sm:text-sm text-white focus:outline-none"
+                  />
+
+                  <textarea
+                    rows={3}
+                    value={newPresetDescription}
+                    onChange={(e) => setNewPresetDescription(e.target.value)}
+                    placeholder="Concise, evocative world description for prompts..."
+                    className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-lg text-base sm:text-sm text-white focus:outline-none"
+                  />
+
+                  {presetCreatorError && (
+                    <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-lg px-2.5 py-1.5">
+                      {presetCreatorError}
+                    </p>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveCustomSettingPreset}
+                      className="flex-1 py-2 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
+                    >
+                      Save Preset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetPresetCreatorState}
+                      className="px-3 py-2 bg-[#000000] hover:bg-[#63050b]/40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 7. Opening Scene */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">
-                Opening Greeting
-              </label>
+              <div className="flex items-center justify-between mb-1 gap-2">
+                <label className="block text-xs font-medium text-[#d5b35e]">
+                  Opening Scene
+                </label>
+                <span className="text-[11px] text-[#f4efe6]/55">
+                  Message #1 on start or reset
+                </span>
+              </div>
               <textarea
                 rows={4}
                 value={editGreeting}
                 onChange={(e) => setEditGreeting(e.target.value)}
-                placeholder="First message when starting or resetting the chat (use *asterisks* for actions and &quot;quotes&quot; for dialogue)..."
+                placeholder="Sets the initial meeting scene and optional first lines of dialogue — inserted as message #1 when starting or resetting the chat (use *asterisks* for actions and &quot;quotes&quot; for dialogue)..."
                 className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
               />
+            </div>
+
+            {/* Persistent Memories (Up to 3) */}
+            <div className="pt-1 border-t border-[#63050b]/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-[#d5b35e]">
+                  Persistent Memories (Up to 3)
+                </label>
+                <span className="text-[11px] text-[#f4efe6]/55">Optional canon anchors</span>
+              </div>
+              <p className="text-[11px] text-[#f4efe6]/65 leading-relaxed">
+                Short, high-importance canon events or decisions (e.g., marriage, betrayal, a war
+                starting in the world) that remain anchored in every prompt without needing repeated
+                chat turns or journal rewrites.
+              </p>
+              <div className="space-y-2">
+                {([0, 1, 2] as const).map((slotIndex) => (
+                  <input
+                    key={slotIndex}
+                    type="text"
+                    value={editMemories[slotIndex]}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEditMemories((prev) => {
+                        const next: [string, string, string] = [...prev] as [
+                          string,
+                          string,
+                          string,
+                        ];
+                        next[slotIndex] = val;
+                        return next;
+                      });
+                    }}
+                    placeholder={`Memory ${slotIndex + 1} (optional)...`}
+                    className="w-full px-3 py-2 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Player Persona Assignment */}
+            <div className="pt-1 border-t border-[#63050b]/60 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-[#d5b35e]">
+                  Player Persona
+                </label>
+                <button
+                  type="button"
+                  onClick={() => openNewPersonaForm({ returnToChar: true })}
+                  className="text-[11px] font-medium text-[#d5b35e] hover:text-white transition-colors"
+                >
+                  + New Persona
+                </button>
+              </div>
+              {personas.length > 0 ? (
+                <select
+                  value={editPersonaId ?? defaultPersona?.id ?? ''}
+                  onChange={(e) =>
+                    setEditPersonaId(e.target.value ? Number(e.target.value) : undefined)
+                  }
+                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                >
+                  {personas.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.gender}){p.isDefault ? ' — Default' : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <p className="text-xs text-[#f4efe6]/70">
+                  No persona created yet. Tap &quot;+ New Persona&quot; to create one.
+                </p>
+              )}
+            </div>
+
+            {/* Compact Chat Style Selector */}
+            <div className="pt-1 border-t border-[#63050b]/60">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-medium text-[#d5b35e]">Chat Style</label>
+                <span className="text-[11px] text-[#f4efe6]/55">Tone &amp; model</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {CHAT_STYLE_IDS.map((styleId) => {
+                  const preset = MODEL_PROMPTS.STYLE_PRESETS[styleId];
+                  const assignedModelName = getModelDisplayName(
+                    styleConfigs[styleId].model,
+                    customModels
+                  );
+                  const isSelected = editChatStyle === styleId;
+                  return (
+                    <button
+                      key={styleId}
+                      type="button"
+                      onClick={() => setEditChatStyle(styleId)}
+                      className={`px-2.5 py-2 rounded-xl text-left border transition-colors ${
+                        isSelected
+                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
+                          : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/80 hover:border-[#d5b35e]/50'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{preset.label}</div>
+                      <div
+                        className={`text-[10px] truncate mt-0.5 ${
+                          isSelected ? 'text-[#f5e7be]' : 'text-[#d5b35e]/75'
+                        }`}
+                      >
+                        {assignedModelName}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="pt-2 pb-6 flex flex-col sm:flex-row gap-3">
@@ -2296,87 +3802,225 @@ export default function App() {
         </div>
       )}
 
-      {/* Full-Screen My Persona Modal */}
+      {/* Full-Screen My Personas & Onboarding Modal */}
       {isPersonaModalOpen && (
         <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
           <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
-            <h2 className="font-semibold text-base text-[#d5b35e]">My Persona</h2>
-            <button
-              type="button"
-              onClick={() => setIsPersonaModalOpen(false)}
-              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
-            >
-              Done
-            </button>
+            <h2 className="font-semibold text-base text-[#d5b35e]">
+              {isPersonaOnboardingRequired ? 'Create Your Persona' : 'My Personas'}
+            </h2>
+            {(!isPersonaOnboardingRequired || personas.length > 0) && (
+              <button
+                type="button"
+                onClick={closePersonaModal}
+                className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+              >
+                {personaReturnToCharModal ? 'Back' : 'Close'}
+              </button>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
-            <p className="text-xs text-[#f4efe6]/75">
-              Your persona is shared with every character so they react to who you are and how you
-              look.
-            </p>
-
-            <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Your Name</label>
-              <input
-                type="text"
-                value={userPersona.name}
-                onChange={(e) => setUserPersona({ ...userPersona, name: e.target.value })}
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Gender</label>
-              <div className="grid grid-cols-2 gap-2">
-                {(['Female', 'Male'] as Gender[]).map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => setUserPersona({ ...userPersona, gender: g })}
-                    className={`py-2.5 rounded-xl text-sm font-medium border transition-colors ${
-                      userPersona.gender === g
-                        ? 'bg-[#9d0812] border-[#d5b35e] text-white'
-                        : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/70 hover:text-[#d5b35e]'
-                    }`}
-                  >
-                    {g}
-                  </button>
-                ))}
+            {isPersonaOnboardingRequired && (
+              <div className="p-3.5 bg-[#171717] border border-[#d5b35e]/50 rounded-xl text-xs text-[#f4efe6]/85 leading-relaxed">
+                <p className="font-semibold text-[#d5b35e] mb-1">Welcome to Dark Chat</p>
+                <p>
+                  Create your Player Persona first so characters know who you are, how you look,
+                  and how to react to you. You can create additional personas anytime and assign
+                  different personas to each character.
+                </p>
               </div>
-            </div>
+            )}
 
-            <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Personality</label>
-              <textarea
-                rows={3}
-                value={userPersona.personality}
-                onChange={(e) => setUserPersona({ ...userPersona, personality: e.target.value })}
-                placeholder="How you act, speak, and carry yourself..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-            </div>
+            {!isPersonaOnboardingRequired && personas.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-[#d5b35e]">
+                    Saved Personas ({personas.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openNewPersonaForm()}
+                    className="px-2.5 py-1 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-xs font-medium transition-colors"
+                  >
+                    + New Persona
+                  </button>
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Appearance</label>
-              <textarea
-                rows={3}
-                value={userPersona.appearance}
-                onChange={(e) => setUserPersona({ ...userPersona, appearance: e.target.value })}
-                placeholder="Your physical features, style, and outfit..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-            </div>
+                <div className="space-y-2">
+                  {personas.map((persona) => {
+                    const isEditingThis = editingPersonaId === persona.id;
+                    return (
+                      <div
+                        key={persona.id}
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
+                          isEditingThis
+                            ? 'bg-[#63050b]/40 border-[#d5b35e]/70'
+                            : 'bg-[#171717] border-[#63050b]/75'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openEditPersonaForm(persona)}
+                          className="flex-1 text-left min-w-0"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-medium text-sm text-white truncate">
+                              {persona.name}
+                            </span>
+                            <span className="text-[11px] text-[#d5b35e]/80 shrink-0">
+                              {persona.gender}
+                            </span>
+                            {persona.isDefault && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#9d0812]/50 border border-[#d5b35e]/35 text-[10px] text-[#f5e7be] shrink-0">
+                                Default
+                              </span>
+                            )}
+                          </div>
+                          {persona.personality && (
+                            <p className="text-xs text-[#f4efe6]/70 truncate mt-0.5">
+                              {persona.personality}
+                            </p>
+                          )}
+                        </button>
 
-            <div className="pt-2 pb-6">
-              <button
-                type="button"
-                onClick={() => setIsPersonaModalOpen(false)}
-                className="w-full py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
-              >
-                Save Persona
-              </button>
-            </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!persona.isDefault && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetDefaultPersona(persona)}
+                              className="px-2 py-1 bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/30 rounded-lg text-[11px] transition-colors"
+                            >
+                              Set Default
+                            </button>
+                          )}
+                          {personas.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePersona(persona)}
+                              title="Delete persona"
+                              className="p-1.5 text-[#f4efe6]/55 hover:text-[#d5b35e] rounded-lg hover:bg-[#63050b]/50 text-xs"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleSavePersona} className="space-y-4 pt-1">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#d5b35e]">
+                  {editingPersonaId === null ? 'New Persona Details' : 'Edit Persona Details'}
+                </h3>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#d5b35e] mb-1">Your Name</label>
+                <input
+                  type="text"
+                  required
+                  value={personaFormName}
+                  onChange={(e) => setPersonaFormName(e.target.value)}
+                  placeholder="Enter your character name..."
+                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#d5b35e] mb-1">Gender</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['Female', 'Male'] as Gender[]).map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => setPersonaFormGender(g)}
+                      className={`py-2.5 rounded-xl text-sm font-medium border transition-colors ${
+                        personaFormGender === g
+                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
+                          : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/70 hover:text-[#d5b35e]'
+                      }`}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#d5b35e] mb-1">
+                  Personality
+                </label>
+                <textarea
+                  rows={3}
+                  value={personaFormPersonality}
+                  onChange={(e) => setPersonaFormPersonality(e.target.value)}
+                  placeholder="How you act, speak, and carry yourself..."
+                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#d5b35e] mb-1">
+                  Appearance
+                </label>
+                <textarea
+                  rows={3}
+                  value={personaFormAppearance}
+                  onChange={(e) => setPersonaFormAppearance(e.target.value)}
+                  placeholder="Your physical features, style, and outfit..."
+                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                />
+              </div>
+
+              {personas.length > 0 && (
+                <label className="flex items-center gap-2.5 text-xs text-[#f4efe6]/85 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={personaFormIsDefault}
+                    disabled={
+                      editingPersonaId !== null &&
+                      personas.length <= 1
+                    }
+                    onChange={(e) => setPersonaFormIsDefault(e.target.checked)}
+                    className="accent-[#9d0812] w-4 h-4 rounded"
+                  />
+                  <span>Set as default persona for new characters</span>
+                </label>
+              )}
+
+              {personaFormError && (
+                <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-xl px-3 py-2">
+                  {personaFormError}
+                </p>
+              )}
+
+              <div className="pt-2 pb-6 flex gap-3">
+                <button
+                  type="submit"
+                  className="flex-1 py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
+                >
+                  {isPersonaOnboardingRequired
+                    ? 'Save Persona & Continue'
+                    : editingPersonaId === null
+                      ? 'Create Persona'
+                      : 'Save Persona'}
+                </button>
+                {(!isPersonaOnboardingRequired || personas.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={closePersonaModal}
+                    className="px-4 py-3 bg-[#171717] hover:bg-[#63050b]/50 text-[#d5b35e] border border-[#63050b] rounded-xl text-sm font-medium transition-colors"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -2513,33 +4157,129 @@ export default function App() {
               </button>
             </div>
 
-            {/* User-Editable Custom Story & Tone Instructions */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-[#d5b35e]">
-                  Custom Instructions (Tone &amp; Style)
-                </label>
+            {/* Explicit Prompt Caching Toggle Card */}
+            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-[#d5b35e]">
+                  Explicit Prompt Caching (cache_control)
+                </h3>
+                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                  Adds{' '}
+                  <code className="text-[#d5b35e] font-mono text-[11px]">
+                    cache_control: &#123; type: &quot;ephemeral&quot; &#125;
+                  </code>{' '}
+                  breakpoints to static and slow-changing prompt blocks for models that require
+                  explicit caching (such as Anthropic and Alibaba Qwen), while working alongside
+                  automatic caching on other models.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={promptCachingEnabled}
+                onClick={() => setPromptCachingEnabled((prev) => !prev)}
+                className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors duration-200 ease-in-out focus:outline-none ${
+                  promptCachingEnabled
+                    ? 'bg-[#9d0812] border-[#d5b35e]/70'
+                    : 'bg-[#000000] border-[#63050b]'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-6 w-6 transform rounded-full shadow-md transition duration-200 ease-in-out ${
+                    promptCachingEnabled
+                      ? 'translate-x-5 bg-[#d5b35e]'
+                      : 'translate-x-0 bg-[#f4efe6]/70'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Style Preset Prompts Editor */}
+            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#d5b35e]">
+                    Chat Style Prompts
+                  </h3>
+                  <p className="text-[11px] text-[#f4efe6]/70 mt-0.5">
+                    Edit tone &amp; pacing instructions for each preset.
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() =>
-                    setCustomInstructions(MODEL_PROMPTS.DEFAULT_CUSTOM_INSTRUCTIONS)
+                    setStyleConfigs((prev) => ({
+                      ...prev,
+                      [editingSettingsStyle]: {
+                        ...prev[editingSettingsStyle],
+                        prompt: MODEL_PROMPTS.STYLE_PRESETS[editingSettingsStyle].defaultPrompt,
+                      },
+                    }))
                   }
-                  className="text-xs text-[#d5b35e]/80 hover:text-[#d5b35e]"
+                  className="text-xs text-[#d5b35e]/80 hover:text-[#d5b35e] shrink-0"
                 >
                   Restore Default
                 </button>
               </div>
-              <p className="text-[11px] text-[#f4efe6]/70">
-                Customize pacing, romantic or darker themes, prose style, and scene preferences.
-              </p>
+
+              <div className="grid grid-cols-4 gap-1.5">
+                {CHAT_STYLE_IDS.map((styleId) => {
+                  const preset = MODEL_PROMPTS.STYLE_PRESETS[styleId];
+                  const isActiveTab = editingSettingsStyle === styleId;
+                  return (
+                    <button
+                      key={styleId}
+                      type="button"
+                      onClick={() => setEditingSettingsStyle(styleId)}
+                      className={`py-2 px-2 rounded-xl text-xs font-medium border transition-colors ${
+                        isActiveTab
+                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
+                          : 'bg-[#000000] border-[#63050b] text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="text-[11px] text-[#d5b35e]/80 flex items-center justify-between gap-2">
+                <span>
+                  Editing:{' '}
+                  <strong className="text-white">
+                    {MODEL_PROMPTS.STYLE_PRESETS[editingSettingsStyle].label}
+                  </strong>
+                </span>
+                <span className="truncate font-mono text-[10px] text-[#f4efe6]/65">
+                  Model: {getModelDisplayName(styleConfigs[editingSettingsStyle].model, customModels)}
+                </span>
+              </div>
+
               <textarea
                 rows={6}
-                value={customInstructions}
-                onChange={(e) => setCustomInstructions(e.target.value)}
-                placeholder="Add custom tone, romantic/dark theme preferences, or stylistic instructions..."
+                value={styleConfigs[editingSettingsStyle].prompt}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setStyleConfigs((prev) => ({
+                    ...prev,
+                    [editingSettingsStyle]: {
+                      ...prev[editingSettingsStyle],
+                      prompt: value,
+                    },
+                  }));
+                }}
+                placeholder={`Enter custom instructions for ${MODEL_PROMPTS.STYLE_PRESETS[editingSettingsStyle].label} style...`}
                 className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl font-mono text-xs text-[#f4efe6] leading-relaxed focus:outline-none"
               />
             </div>
+
+            {isPersisted !== null && (
+              <p className="text-[11px] text-[#f4efe6]/55 text-center">
+                {isPersisted
+                  ? 'Browser persistent storage is active for your local stories.'
+                  : 'Use Export JSON in the menu regularly to back up your stories.'}
+              </p>
+            )}
 
             <div className="pb-6">
               <button
@@ -2554,7 +4294,7 @@ export default function App() {
         </div>
       )}
 
-      {/* API KEY & Custom Model Manager Modal */}
+      {/* Models & API Key Modal */}
       {isApiModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div
@@ -2563,7 +4303,7 @@ export default function App() {
           />
           <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#171717] border border-[#d5b35e]/40 rounded-2xl p-5 space-y-4 z-10 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold text-base text-[#d5b35e]">OpenRouter API & Models</h2>
+              <h2 className="font-semibold text-base text-[#d5b35e]">Models &amp; API Key</h2>
               <button
                 type="button"
                 onClick={() => setIsApiModalOpen(false)}
@@ -2573,7 +4313,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* OpenRouter API Key */}
+            {/* 1. OpenRouter API Key */}
             <div>
               <label className="block text-xs text-[#d5b35e] mb-1">OpenRouter API Key</label>
               <input
@@ -2588,186 +4328,184 @@ export default function App() {
               </p>
             </div>
 
-            {/* Main Chat Model Selector */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs text-[#d5b35e]">Main Chat AI Model</label>
-                {selectedCustomModel && (
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveCustomModel(selectedCustomModel)}
-                    className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
-                  >
-                    Remove Custom
-                  </button>
-                )}
-              </div>
-              <select
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              >
-                <optgroup label="Built-in Free Models">
-                  {FREE_MODELS.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </optgroup>
-                {customModels.length > 0 && (
-                  <optgroup label="My Custom Models">
-                    {customModels.map((cm) => (
-                      <option key={cm.id ?? cm.slug} value={cm.slug}>
-                        {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </div>
-
-            {/* Separate Summary / Journal Model Selector */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs text-[#d5b35e]">
-                  Journal / Summary Model
-                </label>
-                {selectedCustomSummaryModel && (
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveCustomModel(selectedCustomSummaryModel)}
-                    className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
-                  >
-                    Remove Custom
-                  </button>
-                )}
-              </div>
-              <select
-                value={summaryModel}
-                onChange={(e) => setSummaryModel(e.target.value)}
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              >
-                <optgroup label="Built-in Free Models">
-                  {FREE_MODELS.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </optgroup>
-                {customModels.length > 0 && (
-                  <optgroup label="My Custom Models">
-                    {customModels.map((cm) => (
-                      <option key={cm.id ?? cm.slug} value={cm.slug}>
-                        {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-              <p className="text-[11px] text-[#f4efe6]/60 mt-1">
-                Used for Story Journal updates and rebuilds; defaults to a free model.
-              </p>
-            </div>
-
-            {/* Add Custom Model Section */}
-            <div className="pt-3 border-t border-[#63050b]/75 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#d5b35e]">Add Custom Model</span>
-                <span className="text-[10px] text-[#f4efe6]/60">Saved in Dexie</span>
-              </div>
-
-              <input
-                type="text"
-                value={newModelSlug}
-                onChange={(e) => setNewModelSlug(e.target.value)}
-                placeholder="Model slug (e.g. openrouter/auto or @preset/my-preset)"
-                className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-
-              <input
-                type="text"
-                value={newModelLabel}
-                onChange={(e) => setNewModelLabel(e.target.value)}
-                placeholder="Optional display label..."
-                className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-
-              {modelManagerError && (
-                <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-lg px-2.5 py-1.5">
-                  {modelManagerError}
-                </p>
-              )}
-
-              <button
-                type="button"
-                onClick={() => handleAddCustomModel()}
-                className="w-full py-2 bg-[#171717] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 hover:border-[#d5b35e] font-medium rounded-xl text-xs transition-colors"
-              >
-                + Save &amp; Select Model
-              </button>
-            </div>
-
-            {/* Saved Custom Models List */}
-            {customModels.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-medium text-[#d5b35e]/80">
-                  Saved Custom Models ({customModels.length})
+            {/* 2. Add Custom Model / @preset */}
+            <div className="pt-3 border-t border-[#63050b]/70 space-y-3">
+              <form onSubmit={handleAddCustomModel} className="space-y-2.5">
+                <div className="text-xs font-semibold text-[#d5b35e]">
+                  Add Custom Model / @preset
                 </div>
-                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                  {customModels.map((cm) => {
-                    const isSelectedMain = model === cm.slug;
-                    const isSelectedSummary = summaryModel === cm.slug;
-                    return (
+
+                <input
+                  type="text"
+                  value={newModelSlug}
+                  onChange={(e) => setNewModelSlug(e.target.value)}
+                  placeholder="e.g., anthropic/claude-sonnet-4 or @preset/roleplay"
+                  className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                />
+
+                <input
+                  type="text"
+                  value={newModelLabel}
+                  onChange={(e) => setNewModelLabel(e.target.value)}
+                  placeholder="Optional label..."
+                  className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                />
+
+                {modelManagerError && (
+                  <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-lg px-2.5 py-1.5">
+                    {modelManagerError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="w-full py-2 bg-[#63050b] hover:bg-[#9d0812] text-[#f4efe6] border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                >
+                  Add Custom Model
+                </button>
+              </form>
+
+              {customModels.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[11px] font-medium text-[#d5b35e]/85">
+                    Saved Custom Models
+                  </div>
+                  <div className="space-y-1.5">
+                    {customModels.map((cm) => (
                       <div
                         key={cm.id ?? cm.slug}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#000000] border border-[#63050b]/60 text-xs"
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#000000] border border-[#63050b]/80"
                       >
+                        <div className="min-w-0">
+                          {cm.label ? (
+                            <>
+                              <div className="text-xs font-medium text-white truncate">
+                                {cm.label}
+                              </div>
+                              <div className="text-[11px] font-mono text-[#f4efe6]/60 truncate">
+                                {cm.slug}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="text-xs font-mono text-white truncate">{cm.slug}</div>
+                          )}
+                        </div>
                         <button
                           type="button"
-                          onClick={() => setModel(cm.slug)}
-                          className="flex-1 text-left min-w-0"
+                          onClick={() => handleRemoveCustomModel(cm)}
+                          className="px-2.5 py-1 rounded-lg bg-[#171717] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#63050b] text-[11px] font-medium shrink-0 transition-colors"
                         >
-                          <div className="font-medium text-white truncate">
-                            {cm.label || cm.slug}
-                          </div>
-                          <div className="text-[11px] text-[#d5b35e]/70 font-mono truncate">
-                            {cm.slug}
-                          </div>
+                          Delete
                         </button>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {isSelectedMain && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#9d0812] text-white font-medium">
-                              Chat
-                            </span>
-                          )}
-                          {isSelectedSummary && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#63050b] text-[#d5b35e] border border-[#d5b35e]/40 font-medium">
-                              Summary
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveCustomModel(cm)}
-                            title="Delete custom model"
-                            className="p-1 text-[#f4efe6]/50 hover:text-[#d5b35e]"
-                          >
-                            ✕
-                          </button>
-                        </div>
                       </div>
-                    );
-                  })}
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between text-[11px] text-[#f4efe6]/60 pt-1">
-              <span>
-                Storage persistence:{' '}
-                {isPersisted === null ? 'Checking...' : isPersisted ? 'Protected' : 'Best-effort'}
-              </span>
-              <span>Dexie IndexedDB</span>
+              )}
             </div>
+
+            {/* 3. Model Dropdowns (Chat Style Models & Journal Summary Model) */}
+            <div className="space-y-3 pt-3 border-t border-[#63050b]/70">
+              <div className="text-xs font-semibold text-[#d5b35e]">Chat Style Models</div>
+              {CHAT_STYLE_IDS.map((styleId) => {
+                const preset = MODEL_PROMPTS.STYLE_PRESETS[styleId];
+                const currentSlug = styleConfigs[styleId].model;
+                const matchedCustom = customModels.find((cm) => cm.slug === currentSlug) || null;
+                const isActiveCharStyle = activeChar && activeStyleId === styleId;
+
+                return (
+                  <div key={styleId}>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="flex items-center gap-1.5 text-xs text-[#d5b35e]">
+                        <span>{preset.label} Model</span>
+                        {isActiveCharStyle && (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#9d0812]/50 text-[#f5e7be] border border-[#d5b35e]/30">
+                            Active
+                          </span>
+                        )}
+                      </label>
+                      {matchedCustom && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCustomModel(matchedCustom)}
+                          className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
+                        >
+                          Remove Custom
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      value={currentSlug}
+                      onChange={(e) => assignModelToStyle(styleId, e.target.value)}
+                      className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                    >
+                      <optgroup label="Built-in Free Models">
+                        {FREE_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {customModels.length > 0 && (
+                        <optgroup label="My Custom Models">
+                          {customModels.map((cm) => (
+                            <option key={cm.id ?? cm.slug} value={cm.slug}>
+                              {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+                );
+              })}
+
+              {/* Journal Summary Model Selector */}
+              <div className="pt-2 border-t border-[#63050b]/60">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-[#d5b35e]">Journal Summary Model</label>
+                  {selectedCustomSummaryModel && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomModel(selectedCustomSummaryModel)}
+                      className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
+                    >
+                      Remove Custom
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={summaryModel}
+                  onChange={(e) => setSummaryModel(e.target.value)}
+                  className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                >
+                  <optgroup label="Built-in Free Models">
+                    {FREE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {customModels.length > 0 && (
+                    <optgroup label="My Custom Models">
+                      {customModels.map((cm) => (
+                        <option key={cm.id ?? cm.slug} value={cm.slug}>
+                          {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {isPersisted !== null && (
+              <p className="text-[11px] text-[#f4efe6]/55 text-center">
+                {isPersisted
+                  ? 'Browser persistent storage is active for your local stories.'
+                  : 'Use Export JSON in the menu regularly to back up your stories.'}
+              </p>
+            )}
 
             <button
               type="button"
@@ -2776,6 +4514,69 @@ export default function App() {
             >
               Done
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Confirmation Modal (Replaces blocked iframe confirm/alert) */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-[#000000]/80 backdrop-blur-xs"
+            onClick={() => {
+              if (!isConfirmBusy) setConfirmDialog(null);
+            }}
+          />
+          <div className="relative w-full max-w-sm bg-[#171717] border border-[#d5b35e]/45 rounded-2xl p-5 space-y-4 z-10 shadow-2xl">
+            <h3 className="font-semibold text-base text-[#d5b35e]">{confirmDialog.title}</h3>
+            <p className="text-xs text-[#f4efe6]/85 leading-relaxed">{confirmDialog.message}</p>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isConfirmBusy}
+                onClick={() => setConfirmDialog(null)}
+                className="px-3.5 py-2 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-50 text-[#f4efe6]/85 border border-[#63050b] rounded-xl text-xs font-medium transition-colors"
+              >
+                Cancel
+              </button>
+              {confirmDialog.secondaryLabel && confirmDialog.onSecondary && (
+                <button
+                  type="button"
+                  disabled={isConfirmBusy}
+                  onClick={async () => {
+                    const action = confirmDialog.onSecondary;
+                    if (!action) return;
+                    setIsConfirmBusy(true);
+                    try {
+                      await action();
+                    } finally {
+                      setIsConfirmBusy(false);
+                      setConfirmDialog(null);
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-50 text-[#d5b35e] border border-[#d5b35e]/45 rounded-xl text-xs font-semibold transition-colors"
+                >
+                  {confirmDialog.secondaryLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isConfirmBusy}
+                onClick={async () => {
+                  const action = confirmDialog.onConfirm;
+                  setIsConfirmBusy(true);
+                  try {
+                    await action();
+                  } finally {
+                    setIsConfirmBusy(false);
+                    setConfirmDialog(null);
+                  }
+                }}
+                className="px-4 py-2 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-50 text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+              >
+                {isConfirmBusy ? 'Working...' : confirmDialog.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>
       )}
