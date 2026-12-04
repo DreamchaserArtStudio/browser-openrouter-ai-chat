@@ -93,7 +93,7 @@ export interface ChatMessage {
   id?: number;
   characterId: number;
   role: 'user' | 'assistant';
-  type?: 'normal' | 'thought';
+  type?: 'normal' | 'thought' | 'event';
   content: string;
   timestamp: number;
 }
@@ -103,6 +103,44 @@ export interface CustomModel {
   slug: string;
   label?: string;
   createdAt: number;
+}
+
+type FailedTurnState =
+  | {
+      kind: 'normal';
+      characterId: number;
+      userMessageId: number;
+      messageIndex: number;
+    }
+  | {
+      kind: 'thought';
+      characterId: number;
+      rawCommand: string;
+      thoughtFocus: string;
+    }
+  | {
+      kind: 'event';
+      characterId: number;
+      rawCommand: string;
+      eventFocus: string;
+    };
+
+type ExportPayloadType = 'full-backup' | 'characters-with-chats' | 'characters-setup-only';
+type ExportImportTab = 'export' | 'import';
+type ImportMode = 'full-backup' | 'characters-with-chats' | 'characters-setup-only';
+
+interface ParsedImportPreview {
+  fileName: string;
+  exportType: ExportPayloadType;
+  isLegacy: boolean;
+  exportedAt?: string;
+  rawData: Record<string, any>;
+  characters: any[];
+  messages: any[];
+  personas: any[];
+  customSettingPresets: SettingPreset[];
+  customModelsCount: number;
+  messageCountsByCharIndex: number[];
 }
 
 // --- 2. IndexedDB Setup via Dexie (v11) ---
@@ -441,8 +479,9 @@ export const MODEL_PROMPTS = {
   ] satisfies SettingPreset[],
 
   // Cache-optimized assembly (least mutable -> most mutable):
-  // Block 1: static base + active chat style + world setting
-  // Block 2: character sheet + user persona + non-empty persistent memories + Story Journal
+  // Block 1 (cached): static base + active chat style + world setting
+  // Block 2 (cached): active character sheet + active user/player persona
+  // Block 3 (cached when non-empty): non-empty persistent memories + Story Journal
   buildMainChatSystemPromptParts(
     styleId: ChatStyleId,
     stylePrompt: string,
@@ -463,21 +502,7 @@ export const MODEL_PROMPTS = {
 
     const staticAndSettingBlock = `${MODEL_PROMPTS.STATIC_BASE_SYSTEM_PROMPT.trim()}${styleSection}${settingSection}`;
 
-    const nonEmptyMemories = normalizeMemories(char.memories)
-      .map((m) => m.trim())
-      .filter(Boolean);
-    const memoriesSection = nonEmptyMemories.length
-      ? `\n\n--- KEY / PERSISTENT MEMORIES ---\n${nonEmptyMemories
-          .map((m, idx) => `${idx + 1}. ${m}`)
-          .join('\n')}`
-      : '';
-
-    const effectiveJournal = (char.journal || char.history || '').trim();
-    const journalSection = effectiveJournal
-      ? `\n\n--- STORY JOURNAL (BACKGROUND & KEY EVENTS SO FAR) ---\n${effectiveJournal}`
-      : '';
-
-    const characterAndJournalBlock = `--- ACTIVE CHARACTER SHEET ---
+    const characterAndPersonaBlock = `--- ACTIVE CHARACTER SHEET ---
 Name: ${char.name}
 Gender: ${char.gender}
 Appearance: ${char.appearance}
@@ -487,9 +512,28 @@ Personality: ${char.personality}
 Name: ${persona.name}
 Gender: ${persona.gender}
 Personality: ${persona.personality}
-Appearance: ${persona.appearance}${memoriesSection}${journalSection}`;
+Appearance: ${persona.appearance}`;
 
-    return [
+    const nonEmptyMemories = normalizeMemories(char.memories)
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const effectiveJournal = (char.journal || char.history || '').trim();
+
+    const dynamicSections: string[] = [];
+    if (nonEmptyMemories.length > 0) {
+      dynamicSections.push(
+        `--- KEY / PERSISTENT MEMORIES ---\n${nonEmptyMemories
+          .map((m, idx) => `${idx + 1}. ${m}`)
+          .join('\n')}`
+      );
+    }
+    if (effectiveJournal) {
+      dynamicSections.push(
+        `--- STORY JOURNAL (BACKGROUND & KEY EVENTS SO FAR) ---\n${effectiveJournal}`
+      );
+    }
+
+    const parts: PromptContentPart[] = [
       {
         type: 'text',
         text: staticAndSettingBlock,
@@ -497,10 +541,20 @@ Appearance: ${persona.appearance}${memoriesSection}${journalSection}`;
       },
       {
         type: 'text',
-        text: characterAndJournalBlock,
+        text: characterAndPersonaBlock,
         cache_control: { type: 'ephemeral' },
       },
     ];
+
+    if (dynamicSections.length > 0) {
+      parts.push({
+        type: 'text',
+        text: dynamicSections.join('\n\n'),
+        cache_control: { type: 'ephemeral' },
+      });
+    }
+
+    return parts;
   },
 
   buildMainChatSystemPrompt(
@@ -537,13 +591,31 @@ Appearance: ${persona.appearance}${memoriesSection}${journalSection}`;
     }]`;
   },
 
-  // System instruction for Story Journal creation, incremental updates, and full rebuilds
-  buildJournalSystemInstruction(charName: string, personaName: string): string {
-    return `You are a concise story chronicler maintaining a compact canon memory log for an interactive roleplay between ${personaName} (player) and ${charName} (character).
+  // Wraps prior story event messages when feeding chat history or journal transcript
+  formatPastEvent(content: string): string {
+    return `[Story Event in scene: ${content}]`;
+  },
+
+  // Appended at the end of a /e turn to introduce an in-world plot event
+  buildEventDirection(
+    charName: string,
+    personaName: string,
+    styleLabel: string,
+    settingName: string,
+    eventFocus?: string
+  ): string {
+    return `[OOC Narrator Direction: Introduce a concrete, plausible story event right now that fits the ${styleLabel} chat style, the ${settingName || 'current'} world setting, the Story Journal, persistent memories, and the current scene with ${personaName} and ${charName}. Describe an external occurrence, interruption, discovery, arrival, shift in environment, or plot complication—plus ${charName}'s immediate reaction—using *asterisks* for narration/actions and "quotation marks" for any spoken dialogue. Maintain strict continuity, do not speak or act for ${personaName}, and respect all safety boundaries.${
+      eventFocus ? ` Center the event specifically around: ${eventFocus}` : ''
+    }]`;
+  },
+
+  // Static, character-agnostic system instruction for Story Journal creation, incremental updates, and full rebuilds
+  buildJournalSystemInstruction(): string {
+    return `You are a concise story chronicler maintaining a compact canon memory log for an interactive two-character roleplay between a player persona and an AI character (whose names are given in the user prompt).
 
 Output & Length Rules:
 - Write 2 to 4 short, dense paragraphs (target 140–240 words total; never exceed 280 words).
-- Write in third-person past tense using ${personaName} and ${charName} by name.
+- Write in third-person past tense using the player's and character's names consistently.
 - Output ONLY the narrative paragraphs. No title, headers, bullet points, word counts, or intro/outro remarks.
 
 What to Preserve & Merge:
@@ -554,11 +626,19 @@ What to Omit:
 - Cut small talk, moment-by-moment choreography, sensory filler, inner monologue nuances already reflected in actions, and verbatim dialogue quotes.`;
   },
 
-  // User prompt payload for Story Journal generation
-  buildJournalUserPrompt(existingJournal: string, formattedTranscript: string): string {
-    return existingJournal
-      ? `EXISTING JOURNAL (PRESERVE CORE CANON & COMPRESS):\n${existingJournal}\n\n---\nNEW EVENTS TO MERGE:\n${formattedTranscript}\n\nWrite the updated, compact Story Journal (2–4 short paragraphs, max 280 words):`
-      : `STORY EVENTS TO SUMMARIZE:\n${formattedTranscript}\n\nWrite the compact Story Journal (2–4 short paragraphs, max 280 words):`;
+  // User prompt payload for Story Journal generation (least mutable -> most mutable):
+  // 1. Character & player names  2. Normalized existing journal  3. New transcript batch
+  buildJournalUserPrompt(
+    charName: string,
+    personaName: string,
+    existingJournal: string,
+    formattedTranscript: string
+  ): string {
+    const normalizedJournal = existingJournal.trim();
+    const actorsHeader = `CHARACTER: ${charName}\nPLAYER PERSONA: ${personaName}`;
+    return normalizedJournal
+      ? `${actorsHeader}\n\nEXISTING JOURNAL (PRESERVE CORE CANON & COMPRESS):\n${normalizedJournal}\n\n---\nNEW EVENTS TO MERGE:\n${formattedTranscript}\n\nWrite the updated, compact Story Journal (2–4 short paragraphs, max 280 words):`
+      : `${actorsHeader}\n\nSTORY EVENTS TO SUMMARIZE:\n${formattedTranscript}\n\nWrite the compact Story Journal (2–4 short paragraphs, max 280 words):`;
   },
 
   // Minimal, single-purpose system message for suggested replies
@@ -566,8 +646,8 @@ What to Omit:
     'You are a creative fiction assistant. Output only the requested <option1> and <option2> tags.',
 
   // Cache-optimized Suggested Replies assembly (least mutable -> most mutable):
-  // Part 1 (cache_control breakpoint): concise tag instructions + style + setting + player persona & brief character anchor
-  // Part 2 (dynamic tail): non-empty persistent memories + last 2-3 non-thought messages
+  // Part 1 (cache_control breakpoint): static tag instructions + chat style + world setting + player persona + character profile
+  // Part 2 (uncached dynamic tail): non-empty persistent memories + recent messages
   buildSuggestedRepliesUserPromptParts(
     styleId: ChatStyleId,
     stylePrompt: string,
@@ -581,10 +661,11 @@ What to Omit:
     const settingDesc = setting.description.trim();
 
     const staticSections: string[] = [
-      `Write 2 contrasting, in-character first-person ("I") replies for ${persona.name} reacting to ${char.name}'s latest message (1-3 sentences each). Use *asterisks* for physical actions and "quotes" for spoken dialogue. Wrap strictly in <option1>...</option1> and <option2>...</option2> with no intro or outro text.`,
+      `Write 2 contrasting, in-character first-person ("I") replies for the player reacting to the character's latest message (1-3 sentences each). Use *asterisks* for physical actions and "quotes" for spoken dialogue. Wrap strictly in <option1>...</option1> and <option2>...</option2> with no intro or outro text.`,
       `Chat Style (${stylePreset.label}): ${effectiveStylePrompt}`,
       ...(settingDesc ? [`Setting (${setting.name || 'Custom Setting'}): ${settingDesc}`] : []),
-      `Player Persona: ${persona.name} (${persona.gender}; Personality: ${persona.personality}; Appearance: ${persona.appearance})\nCharacter: ${char.name} (Personality: ${char.personality})`,
+      `Player Persona: ${persona.name} (${persona.gender}; Personality: ${persona.personality}; Appearance: ${persona.appearance})`,
+      `Character: ${char.name} (${char.gender}; Personality: ${char.personality}; Appearance: ${char.appearance})`,
     ];
 
     const nonEmptyMemories = normalizeMemories(char.memories)
@@ -1016,11 +1097,15 @@ export default function App() {
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
   const [activeCharId, setActiveCharId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editingMessageDraft, setEditingMessageDraft] = useState('');
+  const [isSavingMessageEdit, setIsSavingMessageEdit] = useState(false);
   const [input, setInput] = useState('');
   const [streamingReply, setStreamingReply] = useState('');
-  const [streamingType, setStreamingType] = useState<'normal' | 'thought'>('normal');
+  const [streamingType, setStreamingType] = useState<'normal' | 'thought' | 'event'>('normal');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
+  const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [isPersisted, setIsPersisted] = useState<boolean | null>(null);
 
   // Story Journal State
@@ -1054,6 +1139,23 @@ export default function App() {
   const [editingSettingsStyle, setEditingSettingsStyle] =
     useState<ChatStyleId>(DEFAULT_CHAT_STYLE);
   const [isApiModalOpen, setIsApiModalOpen] = useState(false);
+  const [isExportImportModalOpen, setIsExportImportModalOpen] = useState(false);
+  const [exportImportTab, setExportImportTab] = useState<ExportImportTab>('export');
+  const [exportImportFeedback, setExportImportFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [selectedExportCharIds, setSelectedExportCharIds] = useState<number[]>([]);
+  const [exportCharactersMode, setExportCharactersMode] = useState<
+    'characters-with-chats' | 'characters-setup-only'
+  >('characters-with-chats');
+  const [exportCharMessageCounts, setExportCharMessageCounts] = useState<Record<number, number>>(
+    {}
+  );
+  const [parsedImport, setParsedImport] = useState<ParsedImportPreview | null>(null);
+  const [importMode, setImportMode] = useState<ImportMode>('full-backup');
+  const [selectedImportCharIndexes, setSelectedImportCharIndexes] = useState<number[]>([]);
+  const [isImporting, setIsImporting] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -1085,7 +1187,7 @@ export default function App() {
   const [presetCreatorError, setPresetCreatorError] = useState('');
 
   const bottomRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const importFileInputRef = useRef<HTMLInputElement>(null);
   const suggestionAbortRef = useRef<AbortController | null>(null);
   const journalUpdatingCharIdRef = useRef<number | null>(null);
 
@@ -1100,7 +1202,9 @@ export default function App() {
     FALLBACK_EMPTY_PERSONA;
   const activeStyleId = resolveChatStyle(activeChar?.chatStyle);
   const isCreatingNewChar = editingCharId === null;
-  const isInnerThoughtCommand = input.trimStart().toLowerCase().startsWith('/i');
+  const trimmedInputStart = input.trimStart();
+  const isInnerThoughtCommand = /^\/i(?:\s|$)/i.test(trimmedInputStart);
+  const isEventCommand = !isInnerThoughtCommand && /^\/e(?:\s|$)/i.test(trimmedInputStart);
   const selectedCustomSummaryModel =
     customModels.find((cm) => cm.slug === summaryModel) || null;
 
@@ -1247,6 +1351,9 @@ export default function App() {
     setSuggestions([]);
     setIsGeneratingSuggestions(false);
     setJournalStatus('');
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    setFailedTurn(null);
 
     db.messages
       .where('characterId')
@@ -1409,15 +1516,26 @@ export default function App() {
         if (m.type === 'thought') {
           return MODEL_PROMPTS.formatPastInnerThought(char.name, m.content);
         }
+        if (m.type === 'event') {
+          return MODEL_PROMPTS.formatPastEvent(m.content);
+        }
         return `${speaker}: ${m.content}`;
       })
       .join('\n\n');
 
-    const journalSystemInstruction = MODEL_PROMPTS.buildJournalSystemInstruction(
-      char.name,
-      charPersona.name
-    );
+    const journalSystemInstruction = MODEL_PROMPTS.buildJournalSystemInstruction();
+    const journalSystemContent: ChatApiContent = promptCachingEnabled
+      ? [
+          {
+            type: 'text',
+            text: journalSystemInstruction,
+            cache_control: { type: 'ephemeral' },
+          },
+        ]
+      : journalSystemInstruction;
     const userPromptContent = MODEL_PROMPTS.buildJournalUserPrompt(
+      char.name,
+      charPersona.name,
       existingJournal,
       formattedTranscript
     );
@@ -1438,7 +1556,7 @@ export default function App() {
           temperature: 0.4,
           max_tokens: JOURNAL_MAX_TOKENS,
           messages: [
-            { role: 'system', content: journalSystemInstruction },
+            { role: 'system', content: journalSystemContent },
             { role: 'user', content: userPromptContent },
           ],
         }),
@@ -1547,7 +1665,12 @@ export default function App() {
       .filter((m) => m.type !== 'thought')
       .slice(-3)
       .map((m) => ({
-        speaker: m.role === 'user' ? charPersona.name : char.name,
+        speaker:
+          m.role === 'user'
+            ? charPersona.name
+            : m.type === 'event'
+              ? 'Story Event'
+              : char.name,
         content: m.content,
       }));
 
@@ -1650,73 +1773,50 @@ export default function App() {
     }
   };
 
-  // --- Send Message or /i Inner Thoughts ---
-  const sendMessage = async (overrideText?: string) => {
-    const rawText = typeof overrideText === 'string' ? overrideText : input;
-    if (!rawText.trim() || isLoading || !activeChar || activeCharId === null) return;
-
-    if (personasLoaded && personas.length === 0) {
-      openNewPersonaForm({ onboarding: true });
-      return;
-    }
-
-    if (!apiKey.trim()) {
-      setError('Please enter your OpenRouter API key first (Menu → Models).');
-      setIsApiModalOpen(true);
-      return;
-    }
-
-    setError('');
-    suggestionAbortRef.current?.abort();
-    setSuggestions([]);
-    setIsGeneratingSuggestions(false);
-
-    const trimmed = rawText.trim();
-    const isThought = trimmed.toLowerCase().startsWith('/i');
-    const thoughtFocus = isThought ? trimmed.replace(/^\/i\s*/i, '').trim() : '';
-
-    const charStyleId = resolveChatStyle(activeChar.chatStyle);
+  // --- Send Message, /i Inner Thoughts, /e Story Event & Resend Failed Turn ---
+  const executeAssistantTurn = async ({
+    targetCharId,
+    targetChar,
+    targetPersona,
+    historyForRequest,
+    turnType,
+    commandFocus,
+    userMessageId,
+    userMessageIndex,
+    rawCommand,
+  }: {
+    targetCharId: number;
+    targetChar: CharacterProfile;
+    targetPersona: UserPersona;
+    historyForRequest: ChatMessage[];
+    turnType: 'normal' | 'thought' | 'event';
+    commandFocus: string;
+    userMessageId?: number;
+    userMessageIndex?: number;
+    rawCommand?: string;
+  }) => {
+    const charStyleId = resolveChatStyle(targetChar.chatStyle);
+    const styleLabel = MODEL_PROMPTS.STYLE_PRESETS[charStyleId].label;
     const activeStyleConfig = styleConfigs[charStyleId];
     const activeChatModel = activeStyleConfig.model || FREE_MODELS[0].id;
 
-    // Immediately show the loading response bubble and clear the input
-    setInput('');
-    setIsLoading(true);
-    setStreamingReply('');
-    setStreamingType(isThought ? 'thought' : 'normal');
-
-    let updatedHistory = [...messages];
-
-    if (!isThought) {
-      const userMsg: ChatMessage = {
-        characterId: activeCharId,
-        role: 'user',
-        type: 'normal',
-        content: trimmed,
-        timestamp: Date.now(),
-      };
-      const savedId = await db.messages.add(userMsg);
-      updatedHistory = [...updatedHistory, { ...userMsg, id: savedId }];
-      setMessages(updatedHistory);
-    }
-
-    const windowedMessages = getSlidingContextMessages(updatedHistory);
-    const activeSetting = resolveCharacterSetting(activeChar, customSettingPresets);
+    const windowedMessages = getSlidingContextMessages(historyForRequest);
+    const activeSetting = resolveCharacterSetting(targetChar, customSettingPresets);
 
     const systemContent: ChatApiContent = promptCachingEnabled
       ? MODEL_PROMPTS.buildMainChatSystemPromptParts(
           charStyleId,
           activeStyleConfig.prompt,
           activeSetting,
-          activeChar,
-          activeChatPersona
+          targetChar,
+          targetPersona
         )
       : MODEL_PROMPTS.buildMainChatSystemPrompt(
           charStyleId,
           activeStyleConfig.prompt,
           activeSetting,
-          activeChar,
-          activeChatPersona
+          targetChar,
+          targetPersona
         );
 
     const apiMessages: { role: 'system' | 'user' | 'assistant'; content: ChatApiContent }[] = [
@@ -1728,23 +1828,36 @@ export default function App() {
         role: m.role,
         content:
           m.type === 'thought'
-            ? MODEL_PROMPTS.formatPastInnerThought(activeChar.name, m.content)
-            : m.content,
+            ? MODEL_PROMPTS.formatPastInnerThought(targetChar.name, m.content)
+            : m.type === 'event'
+              ? MODEL_PROMPTS.formatPastEvent(m.content)
+              : m.content,
       })),
     ];
 
-    if (isThought) {
+    if (turnType === 'thought') {
       apiMessages.push({
         role: 'user',
         content: MODEL_PROMPTS.buildInnerThoughtDirection(
-          activeChar.name,
-          activeChatPersona.name,
-          thoughtFocus
+          targetChar.name,
+          targetPersona.name,
+          commandFocus
+        ),
+      });
+    } else if (turnType === 'event') {
+      apiMessages.push({
+        role: 'user',
+        content: MODEL_PROMPTS.buildEventDirection(
+          targetChar.name,
+          targetPersona.name,
+          styleLabel,
+          activeSetting.name,
+          commandFocus
         ),
       });
     }
 
-    const sessionId = getOrCreateCharacterSessionId(activeCharId);
+    const sessionId = getOrCreateCharacterSessionId(targetCharId);
 
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -1823,41 +1936,257 @@ export default function App() {
         }
       }
 
-      if (fullText.trim()) {
-        const assistantMsg: ChatMessage = {
-          characterId: activeCharId,
-          role: 'assistant',
-          type: isThought ? 'thought' : 'normal',
-          content: fullText.trim(),
-          timestamp: Date.now(),
-        };
-        const aiId = await db.messages.add(assistantMsg);
-        const finalHistory = [...updatedHistory, { ...assistantMsg, id: aiId }];
-        setMessages(finalHistory);
+      if (!fullText.trim()) {
+        throw new Error('No response received from the model. Tap Resend to try again.');
+      }
 
-        if (autoJournalEnabled && contextWindowSize > 0) {
-          const cutoffIndex = Math.max(0, finalHistory.length - contextWindowSize);
-          const outsideWindow = finalHistory.slice(0, cutoffIndex);
-          const lastSummarizedId = activeChar.journalLastMessageId || 0;
-          const unsummarizedOutsideCount = outsideWindow.filter(
-            (m) => (m.id ?? 0) > lastSummarizedId
-          ).length;
+      const assistantMsg: ChatMessage = {
+        characterId: targetCharId,
+        role: 'assistant',
+        type: turnType,
+        content: fullText.trim(),
+        timestamp: Date.now(),
+      };
+      const aiId = await db.messages.add(assistantMsg);
+      const finalHistory = [...historyForRequest, { ...assistantMsg, id: aiId }];
+      setMessages(finalHistory);
+      setFailedTurn(null);
 
-          if (unsummarizedOutsideCount >= JOURNAL_BATCH_THRESHOLD) {
-            generateOrUpdateJournal(activeChar, finalHistory, { silent: true });
-          }
+      if (autoJournalEnabled && contextWindowSize > 0) {
+        const cutoffIndex = Math.max(0, finalHistory.length - contextWindowSize);
+        const outsideWindow = finalHistory.slice(0, cutoffIndex);
+        const lastSummarizedId = targetChar.journalLastMessageId || 0;
+        const unsummarizedOutsideCount = outsideWindow.filter(
+          (m) => (m.id ?? 0) > lastSummarizedId
+        ).length;
+
+        if (unsummarizedOutsideCount >= JOURNAL_BATCH_THRESHOLD) {
+          generateOrUpdateJournal(targetChar, finalHistory, { silent: true });
         }
+      }
 
-        if (!isThought && suggestionsEnabled) {
-          fetchSuggestedReplies(activeChar, finalHistory, activeChatModel);
-        }
+      if (turnType !== 'thought' && suggestionsEnabled) {
+        fetchSuggestedReplies(targetChar, finalHistory, activeChatModel);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to generate response.');
+      if (turnType === 'thought') {
+        setFailedTurn({
+          kind: 'thought',
+          characterId: targetCharId,
+          rawCommand: rawCommand || '/i',
+          thoughtFocus: commandFocus,
+        });
+      } else if (turnType === 'event') {
+        setFailedTurn({
+          kind: 'event',
+          characterId: targetCharId,
+          rawCommand: rawCommand || '/e',
+          eventFocus: commandFocus,
+        });
+      } else if (userMessageId !== undefined && userMessageIndex !== undefined) {
+        setFailedTurn({
+          kind: 'normal',
+          characterId: targetCharId,
+          userMessageId,
+          messageIndex: userMessageIndex,
+        });
+      }
     } finally {
       setStreamingReply('');
       setIsLoading(false);
     }
+  };
+
+  const sendMessage = async (overrideText?: string) => {
+    const rawText = typeof overrideText === 'string' ? overrideText : input;
+    if (!rawText.trim() || isLoading || !activeChar || activeCharId === null) return;
+
+    if (personasLoaded && personas.length === 0) {
+      openNewPersonaForm({ onboarding: true });
+      return;
+    }
+
+    if (!apiKey.trim()) {
+      setError('Please enter your OpenRouter API key first (Menu → Models).');
+      setIsApiModalOpen(true);
+      return;
+    }
+
+    setError('');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    suggestionAbortRef.current?.abort();
+    setSuggestions([]);
+    setIsGeneratingSuggestions(false);
+
+    const trimmed = rawText.trim();
+    const isThought = /^\/i(?:\s|$)/i.test(trimmed);
+    const isEvent = !isThought && /^\/e(?:\s|$)/i.test(trimmed);
+    const turnType: 'normal' | 'thought' | 'event' = isThought
+      ? 'thought'
+      : isEvent
+        ? 'event'
+        : 'normal';
+    const commandFocus = isThought
+      ? trimmed.replace(/^\/i\s*/i, '').trim()
+      : isEvent
+        ? trimmed.replace(/^\/e\s*/i, '').trim()
+        : '';
+
+    // Immediately show the loading response bubble and clear the input
+    setInput('');
+    setIsLoading(true);
+    setStreamingReply('');
+    setStreamingType(turnType);
+
+    let updatedHistory = [...messages];
+    let savedUserMsgId: number | undefined;
+    let savedUserMsgIndex: number | undefined;
+
+    if (turnType === 'normal') {
+      const userMsg: ChatMessage = {
+        characterId: activeCharId,
+        role: 'user',
+        type: 'normal',
+        content: trimmed,
+        timestamp: Date.now(),
+      };
+      const savedId = await db.messages.add(userMsg);
+      savedUserMsgId = savedId;
+      savedUserMsgIndex = updatedHistory.length;
+      updatedHistory = [...updatedHistory, { ...userMsg, id: savedId }];
+      setMessages(updatedHistory);
+    }
+
+    await executeAssistantTurn({
+      targetCharId: activeCharId,
+      targetChar: activeChar,
+      targetPersona: activeChatPersona,
+      historyForRequest: updatedHistory,
+      turnType,
+      commandFocus,
+      userMessageId: savedUserMsgId,
+      userMessageIndex: savedUserMsgIndex,
+      rawCommand: turnType !== 'normal' ? trimmed : undefined,
+    });
+  };
+
+  const handleResendFailedTurn = async () => {
+    if (
+      !failedTurn ||
+      isLoading ||
+      !activeChar ||
+      activeCharId === null ||
+      failedTurn.characterId !== activeCharId
+    ) {
+      return;
+    }
+
+    if (personasLoaded && personas.length === 0) {
+      openNewPersonaForm({ onboarding: true });
+      return;
+    }
+
+    if (!apiKey.trim()) {
+      setError('Please enter your OpenRouter API key first (Menu → Models).');
+      setIsApiModalOpen(true);
+      return;
+    }
+
+    const turnToRetry = failedTurn;
+
+    if (turnToRetry.kind === 'normal') {
+      const foundIndex = messages.findIndex((m) => m.id === turnToRetry.userMessageId);
+      const targetIndex =
+        foundIndex !== -1
+          ? foundIndex
+          : turnToRetry.messageIndex >= 0 &&
+              turnToRetry.messageIndex < messages.length &&
+              messages[turnToRetry.messageIndex]?.role === 'user'
+            ? turnToRetry.messageIndex
+            : -1;
+
+      if (targetIndex === -1) {
+        setFailedTurn(null);
+        return;
+      }
+
+      const targetMsg = messages[targetIndex];
+      const historySlice = messages.slice(0, targetIndex + 1);
+
+      setError('');
+      setFailedTurn(null);
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+      suggestionAbortRef.current?.abort();
+      setSuggestions([]);
+      setIsGeneratingSuggestions(false);
+
+      setIsLoading(true);
+      setStreamingReply('');
+      setStreamingType('normal');
+
+      await executeAssistantTurn({
+        targetCharId: activeCharId,
+        targetChar: activeChar,
+        targetPersona: activeChatPersona,
+        historyForRequest: historySlice,
+        turnType: 'normal',
+        commandFocus: '',
+        userMessageId: targetMsg.id ?? turnToRetry.userMessageId,
+        userMessageIndex: targetIndex,
+      });
+      return;
+    }
+
+    if (turnToRetry.kind === 'event') {
+      setError('');
+      setFailedTurn(null);
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+      suggestionAbortRef.current?.abort();
+      setSuggestions([]);
+      setIsGeneratingSuggestions(false);
+
+      setIsLoading(true);
+      setStreamingReply('');
+      setStreamingType('event');
+
+      await executeAssistantTurn({
+        targetCharId: activeCharId,
+        targetChar: activeChar,
+        targetPersona: activeChatPersona,
+        historyForRequest: messages,
+        turnType: 'event',
+        commandFocus: turnToRetry.eventFocus,
+        rawCommand: turnToRetry.rawCommand,
+      });
+      return;
+    }
+
+    setError('');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    suggestionAbortRef.current?.abort();
+    setSuggestions([]);
+    setIsGeneratingSuggestions(false);
+
+    setIsLoading(true);
+    setStreamingReply('');
+    setStreamingType('thought');
+
+    await executeAssistantTurn({
+      targetCharId: activeCharId,
+      targetChar: activeChar,
+      targetPersona: activeChatPersona,
+      historyForRequest: messages,
+      turnType: 'thought',
+      commandFocus: turnToRetry.thoughtFocus,
+      rawCommand: turnToRetry.rawCommand,
+    });
   };
 
   const handleQuickInnerThoughts = () => {
@@ -1865,10 +2194,73 @@ export default function App() {
     const currentInput = input.trim();
     if (!currentInput) {
       sendMessage('/i');
-    } else if (currentInput.toLowerCase().startsWith('/i')) {
+    } else if (/^\/i(?:\s|$)/i.test(currentInput)) {
       sendMessage(currentInput);
+    } else if (/^\/e(?:\s|$)/i.test(currentInput)) {
+      const strippedFocus = currentInput.replace(/^\/e\s*/i, '').trim();
+      sendMessage(strippedFocus ? `/i ${strippedFocus}` : '/i');
     } else {
       sendMessage(`/i ${currentInput}`);
+    }
+  };
+
+  const handleQuickEvent = () => {
+    if (isLoading || !activeChar) return;
+    const currentInput = input.trim();
+    if (!currentInput) {
+      sendMessage('/e');
+    } else if (/^\/e(?:\s|$)/i.test(currentInput)) {
+      sendMessage(currentInput);
+    } else if (/^\/i(?:\s|$)/i.test(currentInput)) {
+      const strippedFocus = currentInput.replace(/^\/i\s*/i, '').trim();
+      sendMessage(strippedFocus ? `/e ${strippedFocus}` : '/e');
+    } else {
+      sendMessage(`/e ${currentInput}`);
+    }
+  };
+
+  // --- Inline Edit for Newest Assistant Message ---
+  const startEditingLatestAssistantMessage = (msg: ChatMessage) => {
+    if (isLoading || msg.role !== 'assistant' || msg.id === undefined) return;
+    const latestMsg = messages[messages.length - 1];
+    if (!latestMsg || latestMsg.id !== msg.id) return;
+    setEditingMessageId(msg.id);
+    setEditingMessageDraft(msg.content);
+  };
+
+  const cancelEditingLatestAssistantMessage = () => {
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+  };
+
+  const saveEditedLatestAssistantMessage = async (msg: ChatMessage) => {
+    if (isSavingMessageEdit || msg.id === undefined || msg.role !== 'assistant') return;
+    const trimmedContent = editingMessageDraft.trim();
+    if (!trimmedContent) return;
+
+    const latestMsg = messages[messages.length - 1];
+    if (!latestMsg || latestMsg.id !== msg.id) {
+      cancelEditingLatestAssistantMessage();
+      return;
+    }
+
+    setIsSavingMessageEdit(true);
+    try {
+      await db.messages.update(msg.id, { content: trimmedContent });
+      const updatedMessages = messages.map((m) =>
+        m.id === msg.id ? { ...m, content: trimmedContent } : m
+      );
+      setMessages(updatedMessages);
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+
+      if (suggestionsEnabled && msg.type !== 'thought' && activeChar) {
+        const charStyleId = resolveChatStyle(activeChar.chatStyle);
+        const activeChatModel = styleConfigs[charStyleId].model || FREE_MODELS[0].id;
+        fetchSuggestedReplies(activeChar, updatedMessages, activeChatModel);
+      }
+    } finally {
+      setIsSavingMessageEdit(false);
     }
   };
 
@@ -2334,6 +2726,8 @@ export default function App() {
     const updated = await db.characters.orderBy('createdAt').toArray();
     setCharacters(updated);
     if (activeCharId === editingCharId) {
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
       const refreshedMsgs = await db.messages
         .where('characterId')
         .equals(editingCharId)
@@ -2346,6 +2740,11 @@ export default function App() {
   const performResetChat = async (charId: number, targetChar: CharacterProfile) => {
     suggestionAbortRef.current?.abort();
     setSuggestions([]);
+    if (activeCharId === charId) {
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+    }
+    setFailedTurn((prev) => (prev?.characterId === charId ? null : prev));
     await db.messages.where('characterId').equals(charId).delete();
 
     const restoredHistory = editHistory.trim();
@@ -2399,6 +2798,7 @@ export default function App() {
       setSuggestions([]);
       setIsGeneratingSuggestions(false);
     }
+    setFailedTurn((prev) => (prev?.characterId === charId ? null : prev));
 
     await db.messages.where('characterId').equals(charId).delete();
     await db.characters.delete(charId);
@@ -2429,44 +2829,474 @@ export default function App() {
     });
   };
 
-  // --- Backup Export & Import ---
-  const handleExportBackup = async () => {
-    setIsMenuOpen(false);
-    const allChars = await db.characters.toArray();
-    const allMsgs = await db.messages.toArray();
-    const allCustomModels = await db.customModels.toArray();
-    const allPersonas = await db.personas.orderBy('createdAt').toArray();
-    const payload = {
-      app: 'Dark Chat',
-      version: 11,
-      exportedAt: new Date().toISOString(),
-      styleConfigs,
-      summaryModel,
-      suggestionsEnabled,
-      contextWindowSize,
-      autoJournalEnabled,
-      promptCachingEnabled,
-      personas: allPersonas,
-      customSettingPresets,
-      customModels: allCustomModels,
-      characters: allChars.map((c) => ({
-        ...c,
-        memories: normalizeMemories(c.memories),
-      })),
-      messages: allMsgs,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  // --- Export & Import Helpers ---
+  const sanitizeExportFilename = (raw: string): string => {
+    const cleaned = raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return cleaned || 'character';
+  };
+
+  const downloadFileContent = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `dark-chat-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const executeImportBackup = async (data: any, replaceAll: boolean) => {
-    try {
+  const openExportImportModal = async (initialTab: ExportImportTab = 'export') => {
+    setIsMenuOpen(false);
+    setExportImportTab(initialTab);
+    setExportImportFeedback(null);
+    setSelectedExportCharIds(
+      characters.map((c) => c.id).filter((id): id is number => typeof id === 'number')
+    );
+    setIsExportImportModalOpen(true);
 
+    try {
+      const allMsgs = await db.messages.toArray();
+      const counts: Record<number, number> = {};
+      for (const msg of allMsgs) {
+        counts[msg.characterId] = (counts[msg.characterId] || 0) + 1;
+      }
+      setExportCharMessageCounts(counts);
+    } catch {
+      setExportCharMessageCounts({});
+    }
+  };
+
+  const handleExportFullBackup = async () => {
+    try {
+      const allChars = await db.characters.orderBy('createdAt').toArray();
+      const allMsgs = await db.messages.toArray();
+      const allCustomModels = await db.customModels.orderBy('createdAt').toArray();
+      const allPersonas = await db.personas.orderBy('createdAt').toArray();
+
+      const perCharacterSessionIds: Record<
+        number,
+        { chatSessionId?: string; journalSessionId?: string }
+      > = {};
+      for (const c of allChars) {
+        if (c.id === undefined) continue;
+        const chatSessionId = localStorage.getItem(`dc_session_id_${c.id}`);
+        const journalSessionId = localStorage.getItem(`dc_journal_session_id_${c.id}`);
+        if (chatSessionId || journalSessionId) {
+          perCharacterSessionIds[c.id] = {
+            ...(chatSessionId ? { chatSessionId } : {}),
+            ...(journalSessionId ? { journalSessionId } : {}),
+          };
+        }
+      }
+
+      const payload = {
+        exportType: 'full-backup' as const,
+        app: 'Dark Chat',
+        version: 11,
+        exportedAt: new Date().toISOString(),
+        styleConfigs,
+        summaryModel,
+        suggestionsEnabled,
+        contextWindowSize,
+        autoJournalEnabled,
+        promptCachingEnabled,
+        activeCharId,
+        perCharacterSessionIds,
+        personas: allPersonas,
+        customSettingPresets,
+        customModels: allCustomModels,
+        characters: allChars.map((c) => ({
+          ...c,
+          memories: normalizeMemories(c.memories),
+        })),
+        messages: allMsgs,
+      };
+
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      downloadFileContent(
+        JSON.stringify(payload, null, 2),
+        `dark-chat-full-backup-${dateStamp}.json`,
+        'application/json'
+      );
+      setExportImportFeedback({
+        kind: 'success',
+        message: `Exported full backup (${allChars.length} character${allChars.length === 1 ? '' : 's'}, ${allMsgs.length} message${allMsgs.length === 1 ? '' : 's'}).`,
+      });
+    } catch (err: any) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to create full backup.',
+      });
+    }
+  };
+
+  const handleExportChosenCharacters = async () => {
+    if (selectedExportCharIds.length === 0) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: 'Select at least one character to export.',
+      });
+      return;
+    }
+
+    try {
+      const selectedSet = new Set(selectedExportCharIds);
+      const allChars = await db.characters.orderBy('createdAt').toArray();
+      const chosenChars = allChars.filter(
+        (c) => c.id !== undefined && selectedSet.has(c.id)
+      );
+      if (chosenChars.length === 0) {
+        setExportImportFeedback({
+          kind: 'error',
+          message: 'No matching characters found to export.',
+        });
+        return;
+      }
+
+      const allPersonas = await db.personas.orderBy('createdAt').toArray();
+      const referencedPersonaIds = new Set(
+        chosenChars
+          .map((c) => c.personaId)
+          .filter((id): id is number => typeof id === 'number')
+      );
+      const linkedPersonas = allPersonas.filter(
+        (p) => p.id !== undefined && referencedPersonaIds.has(p.id)
+      );
+
+      const referencedPresetIds = new Set(
+        chosenChars
+          .map((c) => c.settingPresetId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      );
+      const linkedCustomPresets = customSettingPresets.filter((p) =>
+        referencedPresetIds.has(p.id)
+      );
+
+      const includeChats = exportCharactersMode === 'characters-with-chats';
+      const exportedMessages = includeChats
+        ? (await db.messages.toArray()).filter((m) => selectedSet.has(m.characterId))
+        : [];
+
+      const exportedCharacters = chosenChars.map((c) => {
+        const cleanMemories = normalizeMemories(c.memories);
+        if (includeChats) {
+          return {
+            ...c,
+            memories: cleanMemories,
+          };
+        }
+        return {
+          ...c,
+          memories: cleanMemories,
+          journal: typeof c.history === 'string' ? c.history : '',
+          journalLastMessageId: 0,
+          journalUpdatedAt: undefined,
+        };
+      });
+
+      const payload = {
+        exportType: exportCharactersMode,
+        app: 'Dark Chat',
+        version: 11,
+        exportedAt: new Date().toISOString(),
+        personas: linkedPersonas,
+        customSettingPresets: linkedCustomPresets,
+        characters: exportedCharacters,
+        messages: exportedMessages,
+      };
+
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const filename = includeChats
+        ? `dark-chat-characters-${dateStamp}.json`
+        : `dark-chat-character-setups-${dateStamp}.json`;
+
+      downloadFileContent(JSON.stringify(payload, null, 2), filename, 'application/json');
+      setExportImportFeedback({
+        kind: 'success',
+        message: includeChats
+          ? `Exported ${exportedCharacters.length} character${exportedCharacters.length === 1 ? '' : 's'} with ${exportedMessages.length} message${exportedMessages.length === 1 ? '' : 's'}.`
+          : `Exported ${exportedCharacters.length} character setup${exportedCharacters.length === 1 ? '' : 's'} (no chat history).`,
+      });
+    } catch (err: any) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to export selected characters.',
+      });
+    }
+  };
+
+  const handleExportActiveChatTxt = async () => {
+    if (!activeChar || activeChar.id === undefined) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: 'No active character selected to export.',
+      });
+      return;
+    }
+
+    try {
+      const charMessages = await db.messages
+        .where('characterId')
+        .equals(activeChar.id)
+        .sortBy('timestamp');
+      const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
+      const journalText = (activeChar.journal || activeChar.history || '').trim();
+      const exportedDate = new Date().toLocaleString();
+
+      const lines: string[] = [
+        `${activeChar.name} — Chat Transcript`,
+        `==================================================`,
+        `Character: ${activeChar.name} (${activeChar.gender})`,
+        `Player Persona: ${activeChatPersona.name} (${activeChatPersona.gender})`,
+        `Chat Style: ${MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label}`,
+        `World Setting: ${resolvedSetting.name} — ${resolvedSetting.description}`,
+        `Exported: ${exportedDate}`,
+      ];
+
+      if (journalText) {
+        lines.push('', '--- STORY JOURNAL ---', journalText);
+      }
+
+      lines.push('', '--- TRANSCRIPT ---', '');
+
+      if (charMessages.length === 0) {
+        lines.push('(No messages yet.)');
+      } else {
+        for (const msg of charMessages) {
+          if (msg.role === 'user') {
+            lines.push(`${activeChatPersona.name}:`);
+          } else if (msg.type === 'thought') {
+            lines.push(`[INNER THOUGHTS — ${activeChar.name}]:`);
+          } else if (msg.type === 'event') {
+            lines.push(`[EVENT]:`);
+          } else {
+            lines.push(`${activeChar.name}:`);
+          }
+          lines.push(msg.content.trim(), '');
+        }
+      }
+
+      const safeName = sanitizeExportFilename(activeChar.name);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      downloadFileContent(
+        lines.join('\n'),
+        `${safeName}-chat-${dateStamp}.txt`,
+        'text/plain;charset=utf-8'
+      );
+      setExportImportFeedback({
+        kind: 'success',
+        message: `Exported ${activeChar.name}'s chat (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .txt.`,
+      });
+    } catch (err: any) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to export .txt transcript.',
+      });
+    }
+  };
+
+  const handleExportActiveChatMd = async () => {
+    if (!activeChar || activeChar.id === undefined) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: 'No active character selected to export.',
+      });
+      return;
+    }
+
+    try {
+      const charMessages = await db.messages
+        .where('characterId')
+        .equals(activeChar.id)
+        .sortBy('timestamp');
+      const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
+      const journalText = (activeChar.journal || activeChar.history || '').trim();
+      const exportedDate = new Date().toLocaleString();
+
+      const lines: string[] = [
+        `# ${activeChar.name} — Chat Transcript`,
+        '',
+        `- **Character:** ${activeChar.name} (${activeChar.gender})`,
+        `- **Player Persona:** ${activeChatPersona.name} (${activeChatPersona.gender})`,
+        `- **Chat Style:** ${MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label}`,
+        `- **World Setting:** ${resolvedSetting.name} — ${resolvedSetting.description}`,
+        `- **Exported:** ${exportedDate}`,
+      ];
+
+      if (journalText) {
+        lines.push('', '## Story Journal', '', journalText);
+      }
+
+      lines.push('', '## Transcript', '');
+
+      if (charMessages.length === 0) {
+        lines.push('_No messages yet._');
+      } else {
+        for (const msg of charMessages) {
+          const content = msg.content.trim();
+          const quotedLines = content
+            .split('\n')
+            .map((line) => (line ? `> ${line}` : '>'))
+            .join('\n');
+
+          if (msg.role === 'user') {
+            lines.push(`### ${activeChatPersona.name}`, '', content, '');
+          } else if (msg.type === 'thought') {
+            lines.push(`> **✦ Inner Thoughts — ${activeChar.name}**`, '>', quotedLines, '');
+          } else if (msg.type === 'event') {
+            lines.push(`> **⚡ Story Event**`, '>', quotedLines, '');
+          } else {
+            lines.push(`### ${activeChar.name}`, '', content, '');
+          }
+        }
+      }
+
+      const safeName = sanitizeExportFilename(activeChar.name);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      downloadFileContent(
+        lines.join('\n'),
+        `${safeName}-chat-${dateStamp}.md`,
+        'text/markdown;charset=utf-8'
+      );
+      setExportImportFeedback({
+        kind: 'success',
+        message: `Exported ${activeChar.name}'s chat (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .md.`,
+      });
+    } catch (err: any) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to export .md transcript.',
+      });
+    }
+  };
+
+  const remapImportedJournalLastMessageId = (
+    rawLastId: unknown,
+    importedPairs: Array<{ oldId?: number; newId: number }>,
+    msgIdMap: Map<number, number>,
+    maxNewId: number,
+    importedJournal: string,
+    importedHistory: string
+  ): number => {
+    if (typeof rawLastId === 'number' && rawLastId > 0) {
+      const exactMapped = msgIdMap.get(rawLastId);
+      if (exactMapped !== undefined) {
+        return exactMapped;
+      }
+      let bestOldId = -1;
+      let bestNewId = 0;
+      for (const pair of importedPairs) {
+        if (typeof pair.oldId === 'number' && pair.oldId <= rawLastId && pair.oldId > bestOldId) {
+          bestOldId = pair.oldId;
+          bestNewId = pair.newId;
+        }
+      }
+      if (bestNewId > 0) {
+        return bestNewId;
+      }
+      return importedJournal && importedJournal !== importedHistory ? maxNewId : 0;
+    }
+
+    if (importedJournal && importedJournal !== importedHistory) {
+      return maxNewId;
+    }
+    return 0;
+  };
+
+  const handleInspectImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setExportImportFeedback(null);
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      if (!data || typeof data !== 'object' || !Array.isArray(data.characters)) {
+        throw new Error('Invalid JSON file: missing characters array.');
+      }
+
+      const rawExportType = data.exportType;
+      const isValidExportType =
+        rawExportType === 'full-backup' ||
+        rawExportType === 'characters-with-chats' ||
+        rawExportType === 'characters-setup-only';
+      const isLegacy = !isValidExportType;
+      const resolvedExportType: ExportPayloadType = isValidExportType
+        ? rawExportType
+        : 'full-backup';
+
+      if (resolvedExportType !== 'characters-setup-only' && !Array.isArray(data.messages)) {
+        throw new Error('Invalid backup format: missing messages array.');
+      }
+
+      const chars: any[] = data.characters.filter(
+        (c: unknown) => Boolean(c) && typeof c === 'object'
+      );
+      if (chars.length === 0) {
+        throw new Error('This JSON file contains no valid character profiles.');
+      }
+
+      const msgs: any[] = Array.isArray(data.messages) ? data.messages : [];
+      const personasList: any[] = Array.isArray(data.personas)
+        ? data.personas
+        : data.userPersona && typeof data.userPersona === 'object'
+          ? [data.userPersona]
+          : [];
+      const presetsList = normalizeCustomSettingPresets(data.customSettingPresets);
+      const customModelsCount = Array.isArray(data.customModels) ? data.customModels.length : 0;
+
+      const messageCountsByCharIndex = chars.map((rawChar) => {
+        if (resolvedExportType === 'characters-setup-only') return 0;
+        if (typeof rawChar.id === 'number') {
+          return msgs.filter((m) => m && m.characterId === rawChar.id).length;
+        }
+        return chars.length === 1 ? msgs.length : 0;
+      });
+
+      const preview: ParsedImportPreview = {
+        fileName: file.name,
+        exportType: resolvedExportType,
+        isLegacy,
+        exportedAt: typeof data.exportedAt === 'string' ? data.exportedAt : undefined,
+        rawData: data,
+        characters: chars,
+        messages: msgs,
+        personas: personasList,
+        customSettingPresets: presetsList,
+        customModelsCount,
+        messageCountsByCharIndex,
+      };
+
+      setParsedImport(preview);
+      setSelectedImportCharIndexes(chars.map((_, idx) => idx));
+      setImportMode(
+        resolvedExportType === 'characters-setup-only'
+          ? 'characters-setup-only'
+          : resolvedExportType === 'characters-with-chats'
+            ? 'characters-with-chats'
+            : 'full-backup'
+      );
+    } catch (err: any) {
+      setParsedImport(null);
+      setSelectedImportCharIndexes([]);
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to read JSON file.',
+      });
+    }
+  };
+
+  const executeFullBackupImport = async (preview: ParsedImportPreview) => {
+    const data = preview.rawData;
+    setIsImporting(true);
+    setExportImportFeedback(null);
+
+    try {
       if (typeof data.suggestionsEnabled === 'boolean') {
         setSuggestionsEnabled(data.suggestionsEnabled);
       }
@@ -2480,43 +3310,28 @@ export default function App() {
         setPromptCachingEnabled(data.promptCachingEnabled);
       }
 
-      const importedPresets = normalizeCustomSettingPresets(data.customSettingPresets);
-      if (replaceAll) {
-        setCustomSettingPresets(importedPresets);
-      } else if (importedPresets.length > 0) {
-        setCustomSettingPresets((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const merged = [...prev];
-          for (const preset of importedPresets) {
-            if (!existingIds.has(preset.id)) {
-              merged.push(preset);
-              existingIds.add(preset.id);
-            }
-          }
-          return merged;
-        });
-      }
+      const importedPresets = preview.customSettingPresets;
+      setCustomSettingPresets(importedPresets);
 
-      if (replaceAll) {
-        await db.messages.clear();
-        await db.characters.clear();
-        await db.customModels.clear();
-        await db.personas.clear();
+      await db.messages.clear();
+      await db.characters.clear();
+      await db.customModels.clear();
+      await db.personas.clear();
+
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('dc_session_id_') || key.startsWith('dc_journal_session_id_')) {
+          localStorage.removeItem(key);
+        }
       }
 
       const personaIdMap = new Map<number, number>();
       if (Array.isArray(data.personas)) {
-        const existingPersonasBeforeImport = await db.personas.orderBy('createdAt').toArray();
-        const hasDefaultAlready = existingPersonasBeforeImport.some((p) => p.isDefault);
-
         for (const rawPersona of data.personas) {
           if (!rawPersona || typeof rawPersona !== 'object') continue;
           const cleanName = typeof rawPersona.name === 'string' ? rawPersona.name.trim() : '';
           if (!cleanName) continue;
           const oldPersonaId = rawPersona.id;
-          const shouldBeDefault =
-            !hasDefaultAlready &&
-            (Boolean(rawPersona.isDefault) || personaIdMap.size === 0);
+          const shouldBeDefault = Boolean(rawPersona.isDefault) || personaIdMap.size === 0;
           const newPersonaId = (await db.personas.add({
             name: cleanName,
             gender: rawPersona.gender === 'Male' ? 'Male' : 'Female',
@@ -2534,26 +3349,20 @@ export default function App() {
         const cleanName =
           typeof data.userPersona.name === 'string' ? data.userPersona.name.trim() : '';
         if (cleanName) {
-          const existingPersonasBeforeImport = await db.personas.orderBy('createdAt').toArray();
-          const alreadyExists = existingPersonasBeforeImport.find(
-            (p) => p.name.toLowerCase() === cleanName.toLowerCase()
-          );
-          if (!alreadyExists) {
-            await db.personas.add({
-              name: cleanName,
-              gender: data.userPersona.gender === 'Male' ? 'Male' : 'Female',
-              personality:
-                typeof data.userPersona.personality === 'string'
-                  ? data.userPersona.personality
-                  : '',
-              appearance:
-                typeof data.userPersona.appearance === 'string'
-                  ? data.userPersona.appearance
-                  : '',
-              isDefault: existingPersonasBeforeImport.length === 0,
-              createdAt: Date.now(),
-            });
-          }
+          await db.personas.add({
+            name: cleanName,
+            gender: data.userPersona.gender === 'Male' ? 'Male' : 'Female',
+            personality:
+              typeof data.userPersona.personality === 'string'
+                ? data.userPersona.personality
+                : '',
+            appearance:
+              typeof data.userPersona.appearance === 'string'
+                ? data.userPersona.appearance
+                : '',
+            isDefault: true,
+            createdAt: Date.now(),
+          });
         }
       }
 
@@ -2580,8 +3389,7 @@ export default function App() {
         (refreshedPersonas.find((p) => p.isDefault) || refreshedPersonas[0])?.id;
 
       if (Array.isArray(data.customModels)) {
-        const existingModels = await db.customModels.toArray();
-        const existingSlugs = new Set(existingModels.map((m) => m.slug));
+        const existingSlugs = new Set<string>();
         for (const rawModel of data.customModels) {
           if (typeof rawModel?.slug === 'string' && rawModel.slug.trim()) {
             const cleanSlug = rawModel.slug.trim();
@@ -2666,24 +3474,15 @@ export default function App() {
         if (importedSummaryModel) setSummaryModel(importedSummaryModel);
       }
 
-      const idMap = new Map<number, number>();
-      const importedCharMaxNewMsgId = new Map<number, number>();
+      const charIdMap = new Map<number, number>();
+      const importedCharsMeta: Array<{
+        newId: number;
+        rawLastMsgId: unknown;
+        journal: string;
+        history: string;
+      }> = [];
 
-      const activePresetsPool = replaceAll
-        ? importedPresets
-        : (() => {
-            const existingIds = new Set(customSettingPresets.map((p) => p.id));
-            const merged = [...customSettingPresets];
-            for (const preset of importedPresets) {
-              if (!existingIds.has(preset.id)) {
-                merged.push(preset);
-                existingIds.add(preset.id);
-              }
-            }
-            return merged;
-          })();
-
-      for (const rawChar of data.characters) {
+      for (const rawChar of preview.characters) {
         const oldId = rawChar.id;
         const { id: _ignored, ...charWithoutId } = rawChar;
         const charHistory = typeof charWithoutId.history === 'string' ? charWithoutId.history : '';
@@ -2699,7 +3498,7 @@ export default function App() {
                 : undefined,
             setting: typeof charWithoutId.setting === 'string' ? charWithoutId.setting : '',
           },
-          activePresetsPool
+          importedPresets
         );
         const importedMemories = normalizeMemories(charWithoutId.memories, charWithoutId);
         const mappedPersonaId =
@@ -2707,7 +3506,7 @@ export default function App() {
             ? (personaIdMap.get(charWithoutId.personaId) ?? importedDefaultPersonaId)
             : importedDefaultPersonaId;
 
-        const newId = await db.characters.add({
+        const newId = (await db.characters.add({
           gender: 'Male',
           personality: '',
           appearance: '',
@@ -2720,23 +3519,68 @@ export default function App() {
           ...(mappedPersonaId !== undefined ? { personaId: mappedPersonaId } : {}),
           journal: charJournal,
           journalLastMessageId: 0,
+          journalUpdatedAt:
+            typeof charWithoutId.journalUpdatedAt === 'number'
+              ? charWithoutId.journalUpdatedAt
+              : undefined,
           createdAt: charWithoutId.createdAt || Date.now(),
-        });
+        })) as number;
+
         if (typeof oldId === 'number') {
-          idMap.set(oldId, newId);
+          charIdMap.set(oldId, newId);
+        }
+        importedCharsMeta.push({
+          newId,
+          rawLastMsgId: rawChar.journalLastMessageId,
+          journal: charJournal.trim(),
+          history: charHistory.trim(),
+        });
+      }
+
+      if (data.perCharacterSessionIds && typeof data.perCharacterSessionIds === 'object') {
+        for (const [oldCharId, newCharId] of charIdMap.entries()) {
+          const entry = data.perCharacterSessionIds[String(oldCharId)];
+          if (entry && typeof entry === 'object') {
+            if (typeof entry.chatSessionId === 'string' && entry.chatSessionId.trim()) {
+              localStorage.setItem(`dc_session_id_${newCharId}`, entry.chatSessionId);
+            }
+            if (typeof entry.journalSessionId === 'string' && entry.journalSessionId.trim()) {
+              localStorage.setItem(`dc_journal_session_id_${newCharId}`, entry.journalSessionId);
+            }
+          }
         }
       }
 
       const fallbackCharId = (await db.characters.toCollection().first())?.id;
-      for (const rawMsg of data.messages) {
-        const { id: _ignored, ...msgWithoutId } = rawMsg;
-        const mappedCharId = idMap.get(rawMsg.characterId) ?? fallbackCharId;
+      const msgIdMap = new Map<number, number>();
+      const importedMsgPairsByChar = new Map<
+        number,
+        Array<{ oldId?: number; newId: number }>
+      >();
+      const importedCharMaxNewMsgId = new Map<number, number>();
+
+      for (const rawMsg of preview.messages) {
+        if (!rawMsg || typeof rawMsg !== 'object') continue;
+        const { id: oldMsgId, ...msgWithoutId } = rawMsg;
+        const mappedCharId = charIdMap.get(rawMsg.characterId) ?? fallbackCharId;
         if (mappedCharId !== undefined) {
-          const newMsgId = await db.messages.add({
+          const newMsgId = (await db.messages.add({
             ...msgWithoutId,
             characterId: mappedCharId,
-            type: rawMsg.type || 'normal',
+            type:
+              rawMsg.type === 'thought' || rawMsg.type === 'event' ? rawMsg.type : 'normal',
+          })) as number;
+
+          if (typeof oldMsgId === 'number') {
+            msgIdMap.set(oldMsgId, newMsgId);
+          }
+          const existingPairs = importedMsgPairsByChar.get(mappedCharId) || [];
+          existingPairs.push({
+            oldId: typeof oldMsgId === 'number' ? oldMsgId : undefined,
+            newId: newMsgId,
           });
+          importedMsgPairsByChar.set(mappedCharId, existingPairs);
+
           const prevMax = importedCharMaxNewMsgId.get(mappedCharId) ?? 0;
           if (newMsgId > prevMax) {
             importedCharMaxNewMsgId.set(mappedCharId, newMsgId);
@@ -2744,20 +3588,300 @@ export default function App() {
         }
       }
 
-      for (const [, newCharId] of idMap.entries()) {
-        const importedChar = await db.characters.get(newCharId);
-        const importedJournal = (importedChar?.journal || '').trim();
-        const importedHistory = (importedChar?.history || '').trim();
-        if (importedJournal && importedJournal !== importedHistory) {
-          const maxId = importedCharMaxNewMsgId.get(newCharId) ?? 0;
-          await db.characters.update(newCharId, { journalLastMessageId: maxId });
+      for (const meta of importedCharsMeta) {
+        const remappedLastId = remapImportedJournalLastMessageId(
+          meta.rawLastMsgId,
+          importedMsgPairsByChar.get(meta.newId) || [],
+          msgIdMap,
+          importedCharMaxNewMsgId.get(meta.newId) ?? 0,
+          meta.journal,
+          meta.history
+        );
+        if (remappedLastId > 0) {
+          await db.characters.update(meta.newId, { journalLastMessageId: remappedLastId });
         }
       }
 
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+      setFailedTurn(null);
+      setSuggestions([]);
+
       const refreshedChars = await db.characters.orderBy('createdAt').toArray();
       setCharacters(refreshedChars);
-      if (refreshedChars.length > 0) {
-        setActiveCharId(refreshedChars[0].id ?? null);
+      const restoredActiveId =
+        typeof data.activeCharId === 'number' && charIdMap.has(data.activeCharId)
+          ? charIdMap.get(data.activeCharId)!
+          : (refreshedChars[0]?.id ?? null);
+      setActiveCharId(restoredActiveId);
+
+      if (refreshedPersonas.length === 0) {
+        openNewPersonaForm({ onboarding: true });
+      } else {
+        setIsPersonaOnboardingRequired(false);
+      }
+
+      setExportImportFeedback({
+        kind: 'success',
+        message: `Full backup restored (${refreshedChars.length} character${refreshedChars.length === 1 ? '' : 's'}, ${preview.messages.length} message${preview.messages.length === 1 ? '' : 's'}).`,
+      });
+    } catch (err: any) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to restore full backup.',
+      });
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const executeSelectiveCharactersImport = async (
+    preview: ParsedImportPreview,
+    includeChats: boolean
+  ) => {
+    if (selectedImportCharIndexes.length === 0) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: 'Select at least one character to import.',
+      });
+      return;
+    }
+
+    setIsImporting(true);
+    setExportImportFeedback(null);
+
+    try {
+      const selectedChars = selectedImportCharIndexes
+        .map((idx) => preview.characters[idx])
+        .filter((c) => Boolean(c) && typeof c === 'object');
+
+      if (selectedChars.length === 0) {
+        setExportImportFeedback({
+          kind: 'error',
+          message: 'No valid characters selected.',
+        });
+        return;
+      }
+
+      const referencedPresetIds = new Set(
+        selectedChars
+          .map((c) => c.settingPresetId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      );
+      const presetsToMerge = preview.customSettingPresets.filter((p) =>
+        referencedPresetIds.has(p.id)
+      );
+      let activePresetsPool = [...customSettingPresets];
+      if (presetsToMerge.length > 0) {
+        const existingPresetIds = new Set(activePresetsPool.map((p) => p.id));
+        const addedPresets: SettingPreset[] = [];
+        for (const preset of presetsToMerge) {
+          if (!existingPresetIds.has(preset.id)) {
+            addedPresets.push(preset);
+            existingPresetIds.add(preset.id);
+          }
+        }
+        if (addedPresets.length > 0) {
+          activePresetsPool = [...activePresetsPool, ...addedPresets];
+          setCustomSettingPresets(activePresetsPool);
+        }
+      }
+
+      const existingPersonas = await db.personas.orderBy('createdAt').toArray();
+      const hasDefaultPersonaAlready = existingPersonas.some((p) => p.isDefault);
+      const personaIdMap = new Map<number, number>();
+      const referencedPersonaIds = new Set(
+        selectedChars
+          .map((c) => c.personaId)
+          .filter((id): id is number => typeof id === 'number')
+      );
+
+      for (const rawPersona of preview.personas) {
+        if (!rawPersona || typeof rawPersona !== 'object') continue;
+        const oldPersonaId = rawPersona.id;
+        if (
+          typeof oldPersonaId === 'number' &&
+          referencedPersonaIds.size > 0 &&
+          !referencedPersonaIds.has(oldPersonaId)
+        ) {
+          continue;
+        }
+        const cleanName = typeof rawPersona.name === 'string' ? rawPersona.name.trim() : '';
+        if (!cleanName) continue;
+        const normalizedGender: Gender = rawPersona.gender === 'Male' ? 'Male' : 'Female';
+
+        const existingMatch =
+          existingPersonas.find(
+            (p) =>
+              p.name.trim().toLowerCase() === cleanName.toLowerCase() &&
+              p.gender === normalizedGender
+          ) ||
+          existingPersonas.find((p) => p.name.trim().toLowerCase() === cleanName.toLowerCase());
+
+        if (existingMatch && existingMatch.id !== undefined) {
+          if (typeof oldPersonaId === 'number') {
+            personaIdMap.set(oldPersonaId, existingMatch.id);
+          }
+          continue;
+        }
+
+        const shouldBeDefault =
+          !hasDefaultPersonaAlready &&
+          existingPersonas.length === 0 &&
+          personaIdMap.size === 0;
+        const newPersonaId = (await db.personas.add({
+          name: cleanName,
+          gender: normalizedGender,
+          personality:
+            typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
+          appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+          isDefault: shouldBeDefault,
+          createdAt: rawPersona.createdAt || Date.now(),
+        })) as number;
+
+        existingPersonas.push({
+          id: newPersonaId,
+          name: cleanName,
+          gender: normalizedGender,
+          personality: typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
+          appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+          isDefault: shouldBeDefault,
+          createdAt: rawPersona.createdAt || Date.now(),
+        });
+
+        if (typeof oldPersonaId === 'number') {
+          personaIdMap.set(oldPersonaId, newPersonaId);
+        }
+      }
+
+      const refreshedPersonas = await db.personas.orderBy('createdAt').toArray();
+      setPersonas(refreshedPersonas);
+      setPersonasLoaded(true);
+      const fallbackDefaultPersonaId =
+        (refreshedPersonas.find((p) => p.isDefault) || refreshedPersonas[0])?.id;
+
+      const msgIdMap = new Map<number, number>();
+      let firstNewCharId: number | null = null;
+      let totalImportedMessages = 0;
+
+      for (const rawChar of selectedChars) {
+        const oldCharId = rawChar.id;
+        const { id: _ignored, ...charWithoutId } = rawChar;
+        const charHistory = typeof charWithoutId.history === 'string' ? charWithoutId.history : '';
+        const charGreeting =
+          typeof charWithoutId.greeting === 'string' ? charWithoutId.greeting : '';
+        const charJournal = includeChats
+          ? typeof charWithoutId.journal === 'string' && charWithoutId.journal.trim()
+            ? charWithoutId.journal
+            : charHistory
+          : charHistory;
+
+        const resolvedImportedSetting = resolveCharacterSetting(
+          {
+            settingPresetId:
+              typeof charWithoutId.settingPresetId === 'string'
+                ? charWithoutId.settingPresetId
+                : undefined,
+            setting: typeof charWithoutId.setting === 'string' ? charWithoutId.setting : '',
+          },
+          activePresetsPool
+        );
+        const importedMemories = normalizeMemories(charWithoutId.memories, charWithoutId);
+        const mappedPersonaId =
+          typeof charWithoutId.personaId === 'number'
+            ? (personaIdMap.get(charWithoutId.personaId) ?? fallbackDefaultPersonaId)
+            : fallbackDefaultPersonaId;
+
+        const newCharId = (await db.characters.add({
+          gender: 'Male',
+          personality: '',
+          appearance: '',
+          ...charWithoutId,
+          settingPresetId: resolvedImportedSetting.id,
+          setting: resolvedImportedSetting.description,
+          chatStyle: resolveChatStyle(charWithoutId.chatStyle),
+          history: charHistory,
+          memories: importedMemories,
+          ...(mappedPersonaId !== undefined ? { personaId: mappedPersonaId } : {}),
+          journal: charJournal,
+          journalLastMessageId: 0,
+          journalUpdatedAt:
+            includeChats && typeof charWithoutId.journalUpdatedAt === 'number'
+              ? charWithoutId.journalUpdatedAt
+              : undefined,
+          createdAt: Date.now(),
+        })) as number;
+
+        if (firstNewCharId === null) {
+          firstNewCharId = newCharId;
+        }
+
+        if (includeChats) {
+          const charMsgs =
+            typeof oldCharId === 'number'
+              ? preview.messages.filter((m) => m && m.characterId === oldCharId)
+              : preview.characters.length === 1
+                ? preview.messages
+                : [];
+
+          const pairs: Array<{ oldId?: number; newId: number }> = [];
+          let maxNewMsgId = 0;
+
+          for (const rawMsg of charMsgs) {
+            if (!rawMsg || typeof rawMsg !== 'object') continue;
+            const { id: oldMsgId, ...msgWithoutId } = rawMsg;
+            const newMsgId = (await db.messages.add({
+              ...msgWithoutId,
+              characterId: newCharId,
+              type:
+                rawMsg.type === 'thought' || rawMsg.type === 'event' ? rawMsg.type : 'normal',
+            })) as number;
+
+            totalImportedMessages += 1;
+            if (typeof oldMsgId === 'number') {
+              msgIdMap.set(oldMsgId, newMsgId);
+            }
+            pairs.push({
+              oldId: typeof oldMsgId === 'number' ? oldMsgId : undefined,
+              newId: newMsgId,
+            });
+            if (newMsgId > maxNewMsgId) {
+              maxNewMsgId = newMsgId;
+            }
+          }
+
+          const remappedLastId = remapImportedJournalLastMessageId(
+            rawChar.journalLastMessageId,
+            pairs,
+            msgIdMap,
+            maxNewMsgId,
+            charJournal.trim(),
+            charHistory.trim()
+          );
+          if (remappedLastId > 0) {
+            await db.characters.update(newCharId, { journalLastMessageId: remappedLastId });
+          }
+        } else if (charGreeting.trim()) {
+          await db.messages.add({
+            characterId: newCharId,
+            role: 'assistant',
+            type: 'normal',
+            content: charGreeting.trim(),
+            timestamp: Date.now(),
+          });
+          totalImportedMessages += 1;
+        }
+      }
+
+      setEditingMessageId(null);
+      setEditingMessageDraft('');
+      setFailedTurn(null);
+      setSuggestions([]);
+
+      const refreshedChars = await db.characters.orderBy('createdAt').toArray();
+      setCharacters(refreshedChars);
+      if (firstNewCharId !== null) {
+        setActiveCharId(firstNewCharId);
       }
 
       if (refreshedPersonas.length === 0) {
@@ -2765,37 +3889,37 @@ export default function App() {
       } else {
         setIsPersonaOnboardingRequired(false);
       }
+
+      setExportImportFeedback({
+        kind: 'success',
+        message: includeChats
+          ? `Imported ${selectedChars.length} character${selectedChars.length === 1 ? '' : 's'} with ${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}.`
+          : `Imported ${selectedChars.length} available character${selectedChars.length === 1 ? '' : 's'} ready for a fresh chat.`,
+      });
     } catch (err: any) {
-      setError(err.message || 'Failed to import JSON backup.');
+      setExportImportFeedback({
+        kind: 'error',
+        message: err?.message || 'Failed to import selected characters.',
+      });
+    } finally {
+      setIsImporting(false);
     }
   };
 
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    setIsMenuOpen(false);
-    if (!file) return;
+  const handleRunSelectedImport = () => {
+    if (!parsedImport) return;
 
-    try {
-      const text = await file.text();
-      const data = JSON.parse(text);
-
-      if (!Array.isArray(data.characters) || !Array.isArray(data.messages)) {
-        throw new Error('Invalid backup format: missing characters or messages array.');
-      }
-
+    if (importMode === 'full-backup') {
       setConfirmDialog({
-        title: 'Import JSON Backup',
-        message:
-          'Choose whether to replace your entire current library with this backup, or merge it with your existing characters.',
+        title: 'Replace Entire Library?',
+        message: `Restoring "${parsedImport.fileName}" as a full backup will permanently replace all current characters, chats, personas, models, and settings. Continue?`,
         confirmLabel: 'Replace Library',
-        secondaryLabel: 'Merge',
-        onConfirm: () => executeImportBackup(data, true),
-        onSecondary: () => executeImportBackup(data, false),
+        onConfirm: () => executeFullBackupImport(parsedImport),
       });
-    } catch (err: any) {
-      setError(err.message || 'Failed to import JSON backup.');
+      return;
     }
+
+    executeSelectiveCharactersImport(parsedImport, importMode === 'characters-with-chats');
   };
 
   const activeWindowCount =
@@ -2804,14 +3928,6 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-dvh bg-[#000000] text-[#f4efe6] font-sans overflow-hidden selection:bg-[#9d0812] selection:text-[#d5b35e]">
-      {/* Hidden file input for JSON import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".json,application/json"
-        onChange={handleImportBackup}
-        className="hidden"
-      />
 
       {/* Top Navigation Bar */}
       <header className="flex items-center justify-between px-3 sm:px-4 py-2.5 bg-[#171717] border-b border-[#63050b]/80 shrink-0 z-20 gap-2">
@@ -2954,18 +4070,11 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] transition-colors"
+                    onClick={() => openExportImportModal('export')}
+                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
                   >
-                    Import JSON
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleExportBackup}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] transition-colors"
-                  >
-                    Export JSON
+                    <span>Export / Import</span>
+                    <span className="text-xs text-[#d5b35e]/80">Backup</span>
                   </button>
                 </div>
               </>
@@ -2990,23 +4099,174 @@ export default function App() {
 
       {/* Main Chat Transcript */}
       <main className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-[#000000]">
-        {messages.map((msg) => {
+        {messages.map((msg, idx) => {
           const isThought = msg.type === 'thought';
+          const isEvent = msg.type === 'event';
           const isUser = msg.role === 'user';
+          const isLatestAssistantMessage =
+            idx === messages.length - 1 &&
+            msg.role === 'assistant' &&
+            msg.id !== undefined &&
+            !isLoading;
+          const isEditingThis =
+            isLatestAssistantMessage && editingMessageId === msg.id;
+          const isFailedUserBubble =
+            isUser &&
+            !isLoading &&
+            failedTurn?.kind === 'normal' &&
+            failedTurn.characterId === activeCharId &&
+            ((msg.id !== undefined && msg.id === failedTurn.userMessageId) ||
+              (msg.id === undefined && idx === failedTurn.messageIndex));
+
+          if (isEvent) {
+            return (
+              <div key={msg.id} className="flex justify-center">
+                <div
+                  className={`max-w-2xl w-full px-4 py-3 rounded-2xl bg-gradient-to-b from-[#63050b]/45 via-[#171717] to-[#171717] border border-[#d5b35e]/70 ring-1 ring-[#9d0812]/40 text-[#f4efe6] text-sm leading-relaxed shadow-lg ${
+                    isEditingThis ? '' : 'whitespace-pre-wrap'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-3 mb-2 pb-1.5 border-b border-[#d5b35e]/25">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-2 py-0.5 rounded-md bg-[#9d0812]/80 border border-[#d5b35e]/55 text-[10px] font-bold uppercase tracking-widest text-[#f5e7be] shrink-0">
+                        ⚡ EVENT
+                      </span>
+                      {activeChar && (
+                        <span className="text-[11px] font-medium text-[#d5b35e]/80 truncate">
+                          {activeChar.name}
+                        </span>
+                      )}
+                    </div>
+                    {isLatestAssistantMessage && !isEditingThis && (
+                      <button
+                        type="button"
+                        onClick={() => startEditingLatestAssistantMessage(msg)}
+                        title="Edit latest story event"
+                        className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
+                      >
+                        ✎ Edit
+                      </button>
+                    )}
+                  </div>
+                  {isEditingThis ? (
+                    <div className="space-y-2.5">
+                      <textarea
+                        rows={Math.min(
+                          14,
+                          Math.max(4, editingMessageDraft.split('\n').length + 1)
+                        )}
+                        value={editingMessageDraft}
+                        onChange={(e) => setEditingMessageDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelEditingLatestAssistantMessage();
+                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                            e.preventDefault();
+                            saveEditedLatestAssistantMessage(msg);
+                          }
+                        }}
+                        autoFocus
+                        className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit}
+                          onClick={cancelEditingLatestAssistantMessage}
+                          className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                          onClick={() => saveEditedLatestAssistantMessage(msg)}
+                          className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
+                        >
+                          {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <FormattedRoleplayText text={msg.content} />
+                  )}
+                </div>
+              </div>
+            );
+          }
 
           if (isThought) {
             return (
               <div key={msg.id} className="flex justify-start">
-                <div className="max-w-2xl w-full sm:w-auto px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#d5b35e]/50 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-lg">
-                  <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#d5b35e] mb-1.5">
-                    <span>✦ INNER THOUGHTS</span>
-                    {activeChar && (
-                      <span className="text-[#d5b35e]/70 font-normal">
-                        — {activeChar.name}
-                      </span>
+                <div
+                  className={`max-w-2xl px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#d5b35e]/50 text-[#f4efe6] text-sm leading-relaxed shadow-lg ${
+                    isEditingThis ? 'w-full' : 'w-full sm:w-auto whitespace-pre-wrap'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-3 mb-1.5">
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#d5b35e] min-w-0">
+                      <span>✦ INNER THOUGHTS</span>
+                      {activeChar && (
+                        <span className="text-[#d5b35e]/70 font-normal truncate">
+                          — {activeChar.name}
+                        </span>
+                      )}
+                    </div>
+                    {isLatestAssistantMessage && !isEditingThis && (
+                      <button
+                        type="button"
+                        onClick={() => startEditingLatestAssistantMessage(msg)}
+                        title="Edit latest inner thoughts"
+                        className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
+                      >
+                        ✎ Edit
+                      </button>
                     )}
                   </div>
-                  <FormattedRoleplayText text={msg.content} isThought />
+                  {isEditingThis ? (
+                    <div className="space-y-2.5">
+                      <textarea
+                        rows={Math.min(
+                          14,
+                          Math.max(4, editingMessageDraft.split('\n').length + 1)
+                        )}
+                        value={editingMessageDraft}
+                        onChange={(e) => setEditingMessageDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelEditingLatestAssistantMessage();
+                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                            e.preventDefault();
+                            saveEditedLatestAssistantMessage(msg);
+                          }
+                        }}
+                        autoFocus
+                        className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit}
+                          onClick={cancelEditingLatestAssistantMessage}
+                          className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                          onClick={() => saveEditedLatestAssistantMessage(msg)}
+                          className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
+                        >
+                          {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <FormattedRoleplayText text={msg.content} isThought />
+                  )}
                 </div>
               </div>
             );
@@ -3018,13 +4278,93 @@ export default function App() {
               className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
             >
               <div
-                className={`max-w-2xl px-4 py-3 rounded-2xl whitespace-pre-wrap leading-relaxed text-sm ${
+                className={`max-w-2xl px-4 py-3 rounded-2xl leading-relaxed text-sm ${
+                  isEditingThis ? 'w-full' : 'whitespace-pre-wrap'
+                } ${
                   isUser
                     ? 'bg-gradient-to-br from-[#9d0812] to-[#63050b] text-white border border-[#d5b35e]/30 rounded-br-sm shadow-md'
                     : 'bg-[#171717] border border-[#63050b]/75 text-[#f4efe6] rounded-bl-sm shadow-md'
                 }`}
               >
-                <FormattedRoleplayText text={msg.content} isUser={isUser} />
+                <div className="flex items-center justify-between gap-3 mb-1">
+                  <div
+                    className={`text-[10px] font-bold uppercase tracking-widest min-w-0 truncate ${
+                      isUser ? 'text-[#f5e7be]/85' : 'text-[#d5b35e]/85'
+                    }`}
+                  >
+                    {isUser ? activeChatPersona.name : activeChar?.name || 'Character'}
+                  </div>
+                  {isLatestAssistantMessage && !isEditingThis && (
+                    <button
+                      type="button"
+                      onClick={() => startEditingLatestAssistantMessage(msg)}
+                      title="Edit latest response"
+                      className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
+                    >
+                      ✎ Edit
+                    </button>
+                  )}
+                </div>
+                {isEditingThis ? (
+                  <div className="space-y-2.5">
+                    <textarea
+                      rows={Math.min(
+                        14,
+                        Math.max(4, editingMessageDraft.split('\n').length + 1)
+                      )}
+                      value={editingMessageDraft}
+                      onChange={(e) => setEditingMessageDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          cancelEditingLatestAssistantMessage();
+                        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          saveEditedLatestAssistantMessage(msg);
+                        }
+                      }}
+                      autoFocus
+                      className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isSavingMessageEdit}
+                        onClick={cancelEditingLatestAssistantMessage}
+                        className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                        onClick={() => saveEditedLatestAssistantMessage(msg)}
+                        className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
+                      >
+                        {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <FormattedRoleplayText text={msg.content} isUser={isUser} />
+                    {isFailedUserBubble && (
+                      <div className="mt-2 pt-2 border-t border-[#d5b35e]/25 flex items-center justify-between gap-3">
+                        <span className="text-[11px] text-[#f5e7be]/85">
+                          Response failed
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleResendFailedTurn}
+                          title="Retry AI response for this message"
+                          className="px-2.5 py-1 bg-[#000000]/65 hover:bg-[#000000] text-[#d5b35e] hover:text-white border border-[#d5b35e]/55 hover:border-[#d5b35e] rounded-lg text-[11px] font-semibold transition-colors shrink-0"
+                        >
+                          ↻ Resend
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           );
@@ -3032,8 +4372,33 @@ export default function App() {
 
         {/* Immediate Loading / Streaming Response Bubble */}
         {(isLoading || streamingReply) && (
-          <div className="flex justify-start">
-            {streamingType === 'thought' ? (
+          <div className={`flex ${streamingType === 'event' ? 'justify-center' : 'justify-start'}`}>
+            {streamingType === 'event' ? (
+              <div className="max-w-2xl w-full px-4 py-3 rounded-2xl bg-gradient-to-b from-[#63050b]/45 via-[#171717] to-[#171717] border border-[#d5b35e]/70 ring-1 ring-[#9d0812]/40 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-lg">
+                <div className="flex items-center gap-2 mb-2 pb-1.5 border-b border-[#d5b35e]/25">
+                  <span className="px-2 py-0.5 rounded-md bg-[#9d0812]/80 border border-[#d5b35e]/55 text-[10px] font-bold uppercase tracking-widest text-[#f5e7be] shrink-0">
+                    ⚡ EVENT
+                  </span>
+                  {activeChar && (
+                    <span className="text-[11px] font-medium text-[#d5b35e]/80 truncate">
+                      {activeChar.name}
+                    </span>
+                  )}
+                </div>
+                {streamingReply ? (
+                  <FormattedRoleplayText text={streamingReply} />
+                ) : (
+                  <div className="flex items-center gap-2 py-0.5 text-xs text-[#d5b35e]/85 italic">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.3s]" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.15s]" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce" />
+                    </span>
+                    <span>Introducing a story event...</span>
+                  </div>
+                )}
+              </div>
+            ) : streamingType === 'thought' ? (
               <div className="max-w-2xl w-full sm:w-auto px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#d5b35e]/50 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-lg">
                 <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#d5b35e] mb-1.5">
                   <span>✦ INNER THOUGHTS</span>
@@ -3058,6 +4423,9 @@ export default function App() {
               </div>
             ) : (
               <div className="max-w-2xl px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#63050b]/75 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-md">
+                <div className="text-[10px] font-bold uppercase tracking-widest text-[#d5b35e]/85 mb-1">
+                  {activeChar?.name || 'Character'}
+                </div>
                 {streamingReply ? (
                   <FormattedRoleplayText text={streamingReply} />
                 ) : (
@@ -3111,6 +4479,42 @@ export default function App() {
         }}
         className="p-2.5 sm:p-3 bg-[#171717] border-t border-[#63050b]/80 shrink-0"
       >
+        {!isLoading &&
+          failedTurn?.kind === 'thought' &&
+          failedTurn.characterId === activeCharId && (
+            <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#f5e7be]/90 truncate min-w-0">
+                ✦ Inner thoughts request failed
+                {failedTurn.thoughtFocus ? ` (${failedTurn.thoughtFocus})` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={handleResendFailedTurn}
+                className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+              >
+                ✦ Resend /i
+              </button>
+            </div>
+          )}
+
+        {!isLoading &&
+          failedTurn?.kind === 'event' &&
+          failedTurn.characterId === activeCharId && (
+            <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#f5e7be]/90 truncate min-w-0">
+                ⚡ Story event request failed
+                {failedTurn.eventFocus ? ` (${failedTurn.eventFocus})` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={handleResendFailedTurn}
+                className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+              >
+                ⚡ Resend /e
+              </button>
+            </div>
+          )}
+
         {isInnerThoughtCommand && (
           <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
             <span>
@@ -3119,15 +4523,33 @@ export default function App() {
           </div>
         )}
 
-        <div className="flex items-end gap-2">
+        {isEventCommand && (
+          <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
+            <span>
+              ⚡ Story Event mode — introducing a concrete plot event into the scene
+            </span>
+          </div>
+        )}
+
+        <div className="flex items-end gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={handleQuickInnerThoughts}
             disabled={isLoading || !activeChar}
             title={`Peek into ${activeChar?.name || 'character'}'s inner thoughts (/i)`}
-            className="px-3 py-2.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-xl text-xs font-semibold shrink-0 transition-colors"
+            className="px-2.5 sm:px-3 py-2.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-xl text-xs font-semibold shrink-0 transition-colors"
           >
             ✦ /i
+          </button>
+
+          <button
+            type="button"
+            onClick={handleQuickEvent}
+            disabled={isLoading || !activeChar}
+            title="Introduce a story event matching the current scene (/e)"
+            className="px-2.5 sm:px-3 py-2.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-xl text-xs font-semibold shrink-0 transition-colors"
+          >
+            ⚡ /e
           </button>
 
           <textarea
@@ -3150,9 +4572,9 @@ export default function App() {
                 sendMessage();
               }
             }}
-            placeholder={`Reply as ${activeChatPersona.name}... (or tap ✦ /i for thoughts)`}
-            className={`flex-1 px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
-              isInnerThoughtCommand
+            placeholder={`Reply as ${activeChatPersona.name}... (/i thoughts, /e event)`}
+            className={`flex-1 min-w-0 px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
+              isInnerThoughtCommand || isEventCommand
                 ? 'border-[#d5b35e] text-[#f5e7be]'
                 : 'border-[#63050b] focus:border-[#d5b35e] text-[#f4efe6]'
             }`}
@@ -3161,13 +4583,19 @@ export default function App() {
           <button
             type="submit"
             disabled={isLoading || !input.trim()}
-            className={`px-4 sm:px-5 py-2.5 disabled:opacity-40 text-white font-semibold rounded-xl text-sm shrink-0 transition-colors border ${
-              isInnerThoughtCommand
+            className={`px-3.5 sm:px-5 py-2.5 disabled:opacity-40 text-white font-semibold rounded-xl text-sm shrink-0 transition-colors border ${
+              isInnerThoughtCommand || isEventCommand
                 ? 'bg-[#63050b] hover:bg-[#9d0812] border-[#d5b35e]/60 text-[#d5b35e]'
                 : 'bg-[#9d0812] hover:bg-[#63050b] border-[#d5b35e]/35'
             }`}
           >
-            {isLoading ? '...' : isInnerThoughtCommand ? 'Peek' : 'Send'}
+            {isLoading
+              ? '...'
+              : isInnerThoughtCommand
+                ? 'Peek'
+                : isEventCommand
+                  ? 'Event'
+                  : 'Send'}
           </button>
         </div>
       </form>
@@ -4277,7 +5705,7 @@ export default function App() {
               <p className="text-[11px] text-[#f4efe6]/55 text-center">
                 {isPersisted
                   ? 'Browser persistent storage is active for your local stories.'
-                  : 'Use Export JSON in the menu regularly to back up your stories.'}
+                  : 'Use Export / Import in the menu regularly to back up your stories.'}
               </p>
             )}
 
@@ -4503,7 +5931,7 @@ export default function App() {
               <p className="text-[11px] text-[#f4efe6]/55 text-center">
                 {isPersisted
                   ? 'Browser persistent storage is active for your local stories.'
-                  : 'Use Export JSON in the menu regularly to back up your stories.'}
+                  : 'Use Export / Import in the menu regularly to back up your stories.'}
               </p>
             )}
 
@@ -4514,6 +5942,555 @@ export default function App() {
             >
               Done
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Export & Import Modal */}
+      {isExportImportModalOpen && (
+        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
+          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
+            <div>
+              <h2 className="font-semibold text-base text-[#d5b35e]">Export &amp; Import</h2>
+              <p className="text-[11px] text-[#f4efe6]/60">
+                Back up your full setup, share character profiles, or save chat transcripts
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsExportImportModalOpen(false)}
+              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
+            {/* Tab Switcher */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#171717] border border-[#63050b]/80 rounded-xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setExportImportTab('export');
+                  setExportImportFeedback(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  exportImportTab === 'export'
+                    ? 'bg-[#9d0812] text-white border border-[#d5b35e]/45'
+                    : 'text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                }`}
+              >
+                Export
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportImportTab('import');
+                  setExportImportFeedback(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  exportImportTab === 'import'
+                    ? 'bg-[#9d0812] text-white border border-[#d5b35e]/45'
+                    : 'text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                }`}
+              >
+                Import
+              </button>
+            </div>
+
+            {/* In-Modal Status / Validation Feedback */}
+            {exportImportFeedback && (
+              <div
+                className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                  exportImportFeedback.kind === 'error'
+                    ? 'bg-[#63050b]/55 border-[#9d0812] text-[#f4efe6]'
+                    : 'bg-[#171717] border-[#d5b35e]/60 text-[#d5b35e]'
+                }`}
+              >
+                <span>{exportImportFeedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setExportImportFeedback(null)}
+                  className="text-[11px] opacity-75 hover:opacity-100 shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {exportImportTab === 'export' ? (
+              <div className="space-y-4 pb-6">
+                {/* 1. Full Backup */}
+                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#d5b35e]">
+                        Full Backup (JSON)
+                      </h3>
+                      <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                        Exports everything needed to resume on another machine: all{' '}
+                        {characters.length} character{characters.length === 1 ? '' : 's'}, chat
+                        histories, Story Journals, personas, custom world presets, custom models,
+                        prompt caching &amp; style settings.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExportFullBackup}
+                    className="w-full py-2.5 px-4 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                  >
+                    Download Full Backup (.json)
+                  </button>
+                </section>
+
+                {/* 2. Export Chosen Characters */}
+                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#d5b35e]">
+                      Export Chosen Characters (JSON)
+                    </h3>
+                    <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                      Pick specific characters to share or archive, either with their full chat
+                      history &amp; Story Journal or as clean character setups ready for a fresh
+                      start.
+                    </p>
+                  </div>
+
+                  {/* Mode Toggle */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setExportCharactersMode('characters-with-chats')}
+                      className={`p-2.5 rounded-xl border text-left transition-colors ${
+                        exportCharactersMode === 'characters-with-chats'
+                          ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
+                          : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/75 hover:border-[#d5b35e]/45'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[#d5b35e]">
+                        Characters + Chats &amp; Journal
+                      </div>
+                      <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                        Includes messages, Story Journal, linked personas &amp; custom presets
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setExportCharactersMode('characters-setup-only')}
+                      className={`p-2.5 rounded-xl border text-left transition-colors ${
+                        exportCharactersMode === 'characters-setup-only'
+                          ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
+                          : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/75 hover:border-[#d5b35e]/45'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[#d5b35e]">
+                        Character Setups Only
+                      </div>
+                      <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                        Sheet, memories, greeting &amp; initial history only (no chat messages)
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Select All / Deselect All */}
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <span className="text-[#f4efe6]/75">
+                      Selected {selectedExportCharIds.length} of {characters.length}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedExportCharIds(
+                            characters
+                              .map((c) => c.id)
+                              .filter((id): id is number => typeof id === 'number')
+                          )
+                        }
+                        className="text-[11px] font-medium text-[#d5b35e] hover:text-white"
+                      >
+                        Select All
+                      </button>
+                      <span className="text-[#63050b]">•</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedExportCharIds([])}
+                        className="text-[11px] font-medium text-[#f4efe6]/65 hover:text-white"
+                      >
+                        Deselect All
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Checklist */}
+                  <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                    {characters.map((char) => {
+                      const charId = char.id;
+                      if (charId === undefined) return null;
+                      const isChecked = selectedExportCharIds.includes(charId);
+                      const msgCount = exportCharMessageCounts[charId] ?? 0;
+                      const styleLabel =
+                        MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(char.chatStyle)].label;
+
+                      return (
+                        <label
+                          key={charId}
+                          className={`flex items-center justify-between gap-3 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
+                            isChecked
+                              ? 'bg-[#63050b]/35 border-[#d5b35e]/60'
+                              : 'bg-[#000000] border-[#63050b]/60 hover:border-[#d5b35e]/35'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() =>
+                                setSelectedExportCharIds((prev) =>
+                                  prev.includes(charId)
+                                    ? prev.filter((id) => id !== charId)
+                                    : [...prev, charId]
+                                )
+                              }
+                              className="w-4 h-4 accent-[#9d0812] shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-white truncate">
+                                {char.name}
+                              </div>
+                              <div className="text-[10px] text-[#f4efe6]/55">
+                                {styleLabel} • {msgCount} message{msgCount === 1 ? '' : 's'}
+                              </div>
+                            </div>
+                          </div>
+                          {char.id === activeCharId && (
+                            <span className="text-[10px] px-1.5 py-0.5 bg-[#000000] border border-[#d5b35e]/40 text-[#d5b35e] rounded shrink-0">
+                              Active
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={selectedExportCharIds.length === 0}
+                    onClick={handleExportChosenCharacters}
+                    className="w-full py-2.5 px-4 bg-[#000000] hover:bg-[#63050b]/55 disabled:opacity-45 text-[#d5b35e] border border-[#d5b35e]/45 rounded-xl text-xs font-semibold transition-colors"
+                  >
+                    Export Selected ({selectedExportCharIds.length}) as JSON
+                  </button>
+                </section>
+
+                {/* 3. Export Active Chat Transcript (.txt / .md) */}
+                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#d5b35e]">
+                      Export Active Chat Transcript
+                    </h3>
+                    <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                      {activeChar
+                        ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) and Story Journal in a readable format.`
+                        : 'Select an active character to export their chat transcript.'}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!activeChar}
+                      onClick={handleExportActiveChatTxt}
+                      className="py-2.5 px-3 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-45 text-[#f4efe6] border border-[#d5b35e]/40 rounded-xl text-xs font-semibold transition-colors"
+                    >
+                      Export .txt
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activeChar}
+                      onClick={handleExportActiveChatMd}
+                      className="py-2.5 px-3 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-45 text-[#d5b35e] border border-[#d5b35e]/40 rounded-xl text-xs font-semibold transition-colors"
+                    >
+                      Export .md
+                    </button>
+                  </div>
+                </section>
+              </div>
+            ) : (
+              <div className="space-y-4 pb-6">
+                {/* 1. File Picker */}
+                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#d5b35e]">
+                        Choose JSON File
+                      </h3>
+                      <p className="text-xs text-[#f4efe6]/70 mt-0.5">
+                        Supports Dark Chat full backups, character exports, and legacy v11 backups.
+                      </p>
+                    </div>
+                    {parsedImport && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setParsedImport(null);
+                          setSelectedImportCharIndexes([]);
+                          setExportImportFeedback(null);
+                        }}
+                        className="text-xs text-[#f4efe6]/65 hover:text-white shrink-0"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  <input
+                    ref={importFileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleInspectImportFile}
+                    className="hidden"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => importFileInputRef.current?.click()}
+                    className="w-full py-3 px-4 bg-[#000000] hover:bg-[#63050b]/40 text-[#d5b35e] border border-dashed border-[#d5b35e]/55 rounded-xl text-xs font-semibold transition-colors"
+                  >
+                    {parsedImport
+                      ? `Loaded: ${parsedImport.fileName} (Choose Another File)`
+                      : 'Select .json File to Inspect'}
+                  </button>
+                </section>
+
+                {/* 2. File Summary & Import Workflows */}
+                {parsedImport && (
+                  <>
+                    <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-[#d5b35e]">File Summary</h3>
+                        <span className="px-2 py-0.5 rounded bg-[#63050b] border border-[#d5b35e]/35 text-[10px] font-semibold text-[#d5b35e]">
+                          {parsedImport.isLegacy
+                            ? 'Legacy v11 Backup'
+                            : parsedImport.exportType === 'full-backup'
+                              ? 'Full Backup'
+                              : parsedImport.exportType === 'characters-with-chats'
+                                ? 'Characters + Chats'
+                                : 'Character Setups Only'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                          <div className="text-sm font-bold text-white">
+                            {parsedImport.characters.length}
+                          </div>
+                          <div className="text-[10px] text-[#f4efe6]/60">Characters</div>
+                        </div>
+                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                          <div className="text-sm font-bold text-white">
+                            {parsedImport.messages.length}
+                          </div>
+                          <div className="text-[10px] text-[#f4efe6]/60">Messages</div>
+                        </div>
+                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                          <div className="text-sm font-bold text-white">
+                            {parsedImport.personas.length}
+                          </div>
+                          <div className="text-[10px] text-[#f4efe6]/60">Personas</div>
+                        </div>
+                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                          <div className="text-sm font-bold text-white">
+                            {parsedImport.customSettingPresets.length}
+                          </div>
+                          <div className="text-[10px] text-[#f4efe6]/60">World Presets</div>
+                        </div>
+                      </div>
+
+                      {parsedImport.exportedAt && (
+                        <p className="text-[11px] text-[#f4efe6]/55">
+                          Exported: {new Date(parsedImport.exportedAt).toLocaleString()}
+                          {parsedImport.customModelsCount > 0
+                            ? ` • Custom Models: ${parsedImport.customModelsCount}`
+                            : ''}
+                        </p>
+                      )}
+                    </section>
+
+                    <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                      <h3 className="text-sm font-semibold text-[#d5b35e]">Import Action</h3>
+
+                      <div className="space-y-2">
+                        {parsedImport.exportType === 'full-backup' && (
+                          <button
+                            type="button"
+                            onClick={() => setImportMode('full-backup')}
+                            className={`w-full p-3 rounded-xl border text-left transition-colors ${
+                              importMode === 'full-backup'
+                                ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
+                                : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold text-[#d5b35e]">
+                              Import Full Backup (Replaces Current Library)
+                            </div>
+                            <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                              Restores all characters, chats, Story Journals, personas, models,
+                              world presets, and settings. Requires confirmation.
+                            </div>
+                          </button>
+                        )}
+
+                        {parsedImport.exportType !== 'characters-setup-only' && (
+                          <button
+                            type="button"
+                            onClick={() => setImportMode('characters-with-chats')}
+                            className={`w-full p-3 rounded-xl border text-left transition-colors ${
+                              importMode === 'characters-with-chats'
+                                ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
+                                : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold text-[#d5b35e]">
+                              Import Chosen Characters with Chats
+                            </div>
+                            <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                              Adds selected characters, their messages, and Story Journals to your
+                              existing library without deleting current characters.
+                            </div>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => setImportMode('characters-setup-only')}
+                          className={`w-full p-3 rounded-xl border text-left transition-colors ${
+                            importMode === 'characters-setup-only'
+                              ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
+                              : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold text-[#d5b35e]">
+                            Import Chosen Characters as Available Characters (Start Fresh)
+                          </div>
+                          <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                            Imports character sheets, memories, initial history, and opening
+                            greeting only — ignoring saved chat history.
+                          </div>
+                        </button>
+                      </div>
+
+                      {importMode !== 'full-backup' && (
+                        <div className="space-y-2 pt-1 border-t border-[#63050b]/60">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-[#f4efe6]/75">
+                              Select characters ({selectedImportCharIndexes.length} of{' '}
+                              {parsedImport.characters.length})
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedImportCharIndexes(
+                                    parsedImport.characters.map((_, idx) => idx)
+                                  )
+                                }
+                                className="text-[11px] font-medium text-[#d5b35e] hover:text-white"
+                              >
+                                Select All
+                              </button>
+                              <span className="text-[#63050b]">•</span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedImportCharIndexes([])}
+                                className="text-[11px] font-medium text-[#f4efe6]/65 hover:text-white"
+                              >
+                                Deselect All
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                            {parsedImport.characters.map((rawChar, idx) => {
+                              const isChecked = selectedImportCharIndexes.includes(idx);
+                              const msgCount = parsedImport.messageCountsByCharIndex[idx] ?? 0;
+                              const charName =
+                                typeof rawChar?.name === 'string' && rawChar.name.trim()
+                                  ? rawChar.name.trim()
+                                  : `Character ${idx + 1}`;
+                              const hasJournal =
+                                typeof rawChar?.journal === 'string' &&
+                                rawChar.journal.trim().length > 0 &&
+                                rawChar.journal.trim() !==
+                                  (typeof rawChar?.history === 'string'
+                                    ? rawChar.history.trim()
+                                    : '');
+
+                              return (
+                                <label
+                                  key={idx}
+                                  className={`flex items-center justify-between gap-3 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
+                                    isChecked
+                                      ? 'bg-[#63050b]/35 border-[#d5b35e]/60'
+                                      : 'bg-[#000000] border-[#63050b]/60 hover:border-[#d5b35e]/35'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() =>
+                                        setSelectedImportCharIndexes((prev) =>
+                                          prev.includes(idx)
+                                            ? prev.filter((i) => i !== idx)
+                                            : [...prev, idx]
+                                        )
+                                      }
+                                      className="w-4 h-4 accent-[#9d0812] shrink-0"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-medium text-white truncate">
+                                        {charName}
+                                      </div>
+                                      <div className="text-[10px] text-[#f4efe6]/55">
+                                        {importMode === 'characters-with-chats'
+                                          ? `${msgCount} message${msgCount === 1 ? '' : 's'}${hasJournal ? ' • Has Story Journal' : ''}`
+                                          : rawChar?.greeting?.trim()
+                                            ? 'Starts fresh with opening greeting'
+                                            : 'Starts fresh (blank chat)'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={
+                          isImporting ||
+                          (importMode !== 'full-backup' && selectedImportCharIndexes.length === 0)
+                        }
+                        onClick={handleRunSelectedImport}
+                        className="w-full py-2.5 px-4 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-45 text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                      >
+                        {isImporting
+                          ? 'Importing...'
+                          : importMode === 'full-backup'
+                            ? 'Restore Full Backup'
+                            : importMode === 'characters-with-chats'
+                              ? `Import ${selectedImportCharIndexes.length} Character${selectedImportCharIndexes.length === 1 ? '' : 's'} with Chats`
+                              : `Import ${selectedImportCharIndexes.length} Character Setup${selectedImportCharIndexes.length === 1 ? '' : 's'}`}
+                      </button>
+                    </section>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
