@@ -825,7 +825,7 @@ function FormattedRoleplayText({
                 sub.startsWith('*') && sub.endsWith('*') && sub.length > 2;
               const displayActionText = isAsteriskWrapped
                 ? sub.slice(1, -1)
-                : sub.replace(/^\*+|\*+$/g, '');
+                : sub.replace(/\*/g, '');
 
               if (!displayActionText) return null;
 
@@ -1118,6 +1118,7 @@ export default function App() {
   // Suggested Replies State
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [isGeneratingSuggestions, setIsGeneratingSuggestions] = useState(false);
+  const [areSuggestionsCollapsed, setAreSuggestionsCollapsed] = useState(false);
 
   // Navigation & Modal State
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -1350,6 +1351,7 @@ export default function App() {
     suggestionAbortRef.current?.abort();
     setSuggestions([]);
     setIsGeneratingSuggestions(false);
+    setAreSuggestionsCollapsed(false);
     setJournalStatus('');
     setEditingMessageId(null);
     setEditingMessageDraft('');
@@ -1653,6 +1655,7 @@ export default function App() {
 
     setIsGeneratingSuggestions(true);
     setSuggestions([]);
+    setAreSuggestionsCollapsed(false);
 
     const charPersona: UserPersona =
       (char.personaId !== undefined
@@ -3930,47 +3933,80 @@ export default function App() {
     <div className="flex flex-col h-dvh bg-[#000000] text-[#f4efe6] font-sans overflow-hidden selection:bg-[#9d0812] selection:text-[#d5b35e]">
 
       {/* Top Navigation Bar */}
-      <header className="flex items-center justify-between px-3 sm:px-4 py-2.5 bg-[#171717] border-b border-[#63050b]/80 shrink-0 z-20 gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="flex items-center justify-between px-2.5 sm:px-4 py-2 sm:py-2.5 bg-[#171717] border-b border-[#63050b]/80 shrink-0 z-20 gap-1.5 sm:gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => setIsDrawerOpen(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 text-[#f4efe6] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium shrink-0 transition-colors"
+            aria-label={`Characters (${characters.length})`}
+            title="Characters"
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 text-[#f4efe6] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium shrink-0 transition-colors"
           >
-            <span>Characters</span>
+            <svg
+              className="w-3.5 h-3.5 text-[#d5b35e] sm:hidden"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"
+              />
+            </svg>
+            <span className="hidden sm:inline">Characters</span>
             <span className="px-1.5 py-0.2 bg-[#63050b] text-[#d5b35e] rounded text-[10px] font-semibold">
               {characters.length}
             </span>
           </button>
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-bold uppercase tracking-widest text-[#d5b35e] shrink-0 hidden sm:inline">
-                Dark Chat
+          <button
+            type="button"
+            onClick={() => activeChar && openEditCharacterModal(activeChar)}
+            disabled={!activeChar}
+            title={activeChar ? `Open ${activeChar.name}'s Character Sheet` : undefined}
+            className="min-w-0 flex items-center gap-1.5 px-1.5 py-1 -mx-1 rounded-lg hover:bg-[#63050b]/30 disabled:opacity-60 text-left transition-colors"
+          >
+            <span className="text-[11px] font-bold uppercase tracking-widest text-[#d5b35e] shrink-0 hidden sm:inline">
+              Dark Chat
+            </span>
+            <span className="text-[#9d0812] hidden sm:inline">•</span>
+            <h1 className="font-semibold text-sm text-white truncate min-w-0">
+              {activeChar?.name || 'Loading...'}
+            </h1>
+            {activeChar && (
+              <span className="px-1.5 py-0.5 rounded bg-[#63050b]/60 border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
+                {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
               </span>
-              <span className="text-[#9d0812] hidden sm:inline">•</span>
-              <h1 className="font-semibold text-sm text-white truncate">
-                {activeChar?.name || 'Loading...'}
-              </h1>
-              {activeChar && (
-                <span className="px-1.5 py-0.5 rounded bg-[#63050b]/60 border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
-                  {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
-                </span>
-              )}
-            </div>
-          </div>
+            )}
+          </button>
         </div>
 
         {/* Right Controls: Journal Quick Button + Hamburger Menu */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={openJournalModal}
             disabled={!activeChar}
+            aria-label="Open Story Journal"
             title="Open Story Journal"
-            className="relative flex items-center gap-1.5 px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 disabled:opacity-40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium transition-colors"
+            className="relative flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 disabled:opacity-40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium transition-colors"
           >
-            <span>Journal</span>
+            <svg
+              className="w-4 h-4 sm:hidden"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"
+              />
+            </svg>
+            <span className="hidden sm:inline">Journal</span>
             {isUpdatingJournal ? (
               <span className="w-2 h-2 rounded-full bg-[#d5b35e] animate-pulse" />
             ) : currentEffectiveJournal ? (
@@ -3983,7 +4019,7 @@ export default function App() {
               type="button"
               onClick={() => setIsMenuOpen((prev) => !prev)}
               aria-label="Open menu"
-              className="relative p-2 bg-[#000000] hover:bg-[#63050b]/40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 transition-colors"
+              className="relative p-1.5 sm:p-2 bg-[#000000] hover:bg-[#63050b]/40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 transition-colors"
             >
               <svg
                 className="w-5 h-5"
@@ -4450,22 +4486,39 @@ export default function App() {
       {suggestionsEnabled && (isGeneratingSuggestions || suggestions.length > 0) && !isLoading && (
         <div className="px-3 sm:px-4 py-2 bg-[#171717] border-t border-[#63050b]/70 shrink-0">
           {isGeneratingSuggestions ? (
-            <div className="flex items-center gap-2 text-xs text-[#d5b35e]/85 py-1.5">
+            <div className="flex items-center gap-2 text-xs text-[#d5b35e]/85 py-1">
               <span className="inline-block w-2 h-2 rounded-full bg-[#d5b35e] animate-pulse" />
               <span>Crafting suggested replies for {activeChatPersona.name}...</span>
             </div>
           ) : (
-            <div className="flex flex-col md:flex-row md:items-stretch gap-2">
-              {suggestions.map((suggestion, idx) => (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#d5b35e]/85">
+                  Suggested Replies ({suggestions.length})
+                </span>
                 <button
-                  key={idx}
                   type="button"
-                  onClick={() => sendMessage(suggestion)}
-                  className="w-full md:w-auto md:flex-1 min-w-0 text-left px-3 py-2.5 rounded-xl bg-[#000000] hover:bg-[#63050b]/35 border border-[#d5b35e]/30 hover:border-[#d5b35e] text-xs text-[#f4efe6] leading-relaxed whitespace-pre-wrap break-words transition-colors"
+                  onClick={() => setAreSuggestionsCollapsed((prev) => !prev)}
+                  aria-expanded={!areSuggestionsCollapsed}
+                  className="px-2.5 py-0.5 rounded-full bg-[#000000] hover:bg-[#63050b]/45 border border-[#d5b35e]/40 hover:border-[#d5b35e] text-[11px] font-medium text-[#d5b35e] transition-colors"
                 >
-                  <FormattedRoleplayText text={suggestion} isUser />
+                  {areSuggestionsCollapsed ? 'Show' : 'Hide'}
                 </button>
-              ))}
+              </div>
+              {!areSuggestionsCollapsed && (
+                <div className="flex flex-col md:flex-row md:items-stretch gap-2">
+                  {suggestions.map((suggestion, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => sendMessage(suggestion)}
+                      className="w-full md:w-auto md:flex-1 min-w-0 text-left px-3 py-2.5 rounded-xl bg-[#000000] hover:bg-[#63050b]/35 border border-[#d5b35e]/30 hover:border-[#d5b35e] text-xs text-[#f4efe6] leading-relaxed whitespace-pre-wrap break-words transition-colors"
+                    >
+                      <FormattedRoleplayText text={suggestion} isUser />
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -4477,80 +4530,102 @@ export default function App() {
           e.preventDefault();
           sendMessage();
         }}
-        className="p-2.5 sm:p-3 bg-[#171717] border-t border-[#63050b]/80 shrink-0"
+        className="bg-[#171717] border-t border-[#63050b]/80 shrink-0 pb-[env(safe-area-inset-bottom)]"
       >
-        {!isLoading &&
-          failedTurn?.kind === 'thought' &&
-          failedTurn.characterId === activeCharId && (
-            <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
-              <span className="text-[#f5e7be]/90 truncate min-w-0">
-                ✦ Inner thoughts request failed
-                {failedTurn.thoughtFocus ? ` (${failedTurn.thoughtFocus})` : ''}
+        <div className="p-2.5 sm:p-3">
+          {!isLoading &&
+            failedTurn?.kind === 'thought' &&
+            failedTurn.characterId === activeCharId && (
+              <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+                <span className="text-[#f5e7be]/90 truncate min-w-0">
+                  ✦ Inner thoughts request failed
+                  {failedTurn.thoughtFocus ? ` (${failedTurn.thoughtFocus})` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResendFailedTurn}
+                  className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+                >
+                  ✦ Resend /i
+                </button>
+              </div>
+            )}
+
+          {!isLoading &&
+            failedTurn?.kind === 'event' &&
+            failedTurn.characterId === activeCharId && (
+              <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+                <span className="text-[#f5e7be]/90 truncate min-w-0">
+                  ⚡ Story event request failed
+                  {failedTurn.eventFocus ? ` (${failedTurn.eventFocus})` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResendFailedTurn}
+                  className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+                >
+                  ⚡ Resend /e
+                </button>
+              </div>
+            )}
+
+          {isInnerThoughtCommand && (
+            <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
+              <span>
+                ✦ Inner Thoughts mode — peeking into {activeChar?.name || 'character'}&apos;s mind
               </span>
-              <button
-                type="button"
-                onClick={handleResendFailedTurn}
-                className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
-              >
-                ✦ Resend /i
-              </button>
             </div>
           )}
 
-        {!isLoading &&
-          failedTurn?.kind === 'event' &&
-          failedTurn.characterId === activeCharId && (
-            <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
-              <span className="text-[#f5e7be]/90 truncate min-w-0">
-                ⚡ Story event request failed
-                {failedTurn.eventFocus ? ` (${failedTurn.eventFocus})` : ''}
+          {isEventCommand && (
+            <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
+              <span>
+                ⚡ Story Event mode — introducing a concrete plot event into the scene
               </span>
-              <button
-                type="button"
-                onClick={handleResendFailedTurn}
-                className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
-              >
-                ⚡ Resend /e
-              </button>
             </div>
           )}
 
-        {isInnerThoughtCommand && (
-          <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
-            <span>
-              ✦ Inner Thoughts mode — peeking into {activeChar?.name || 'character'}&apos;s mind
-            </span>
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleQuickInnerThoughts}
+                disabled={isLoading || !activeChar}
+                title={`Peek into ${activeChar?.name || 'character'}'s inner thoughts (/i)`}
+                className="px-2.5 py-1 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-lg text-xs font-semibold shrink-0 transition-colors"
+              >
+                ✦ /i
+              </button>
+
+              <button
+                type="button"
+                onClick={handleQuickEvent}
+                disabled={isLoading || !activeChar}
+                title="Introduce a story event matching the current scene (/e)"
+                className="px-2.5 py-1 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-lg text-xs font-semibold shrink-0 transition-colors"
+              >
+                ⚡ /e
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLoading || !input.trim()}
+              className={`px-4 py-1 disabled:opacity-40 text-white font-semibold rounded-lg text-xs shrink-0 transition-colors border ${
+                isInnerThoughtCommand || isEventCommand
+                  ? 'bg-[#63050b] hover:bg-[#9d0812] border-[#d5b35e]/60 text-[#d5b35e]'
+                  : 'bg-[#9d0812] hover:bg-[#63050b] border-[#d5b35e]/35'
+              }`}
+            >
+              {isLoading
+                ? '...'
+                : isInnerThoughtCommand
+                  ? 'Peek'
+                  : isEventCommand
+                    ? 'Event'
+                    : 'Send'}
+            </button>
           </div>
-        )}
-
-        {isEventCommand && (
-          <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
-            <span>
-              ⚡ Story Event mode — introducing a concrete plot event into the scene
-            </span>
-          </div>
-        )}
-
-        <div className="flex items-end gap-1.5 sm:gap-2">
-          <button
-            type="button"
-            onClick={handleQuickInnerThoughts}
-            disabled={isLoading || !activeChar}
-            title={`Peek into ${activeChar?.name || 'character'}'s inner thoughts (/i)`}
-            className="px-2.5 sm:px-3 py-2.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-xl text-xs font-semibold shrink-0 transition-colors"
-          >
-            ✦ /i
-          </button>
-
-          <button
-            type="button"
-            onClick={handleQuickEvent}
-            disabled={isLoading || !activeChar}
-            title="Introduce a story event matching the current scene (/e)"
-            className="px-2.5 sm:px-3 py-2.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-xl text-xs font-semibold shrink-0 transition-colors"
-          >
-            ⚡ /e
-          </button>
 
           <textarea
             rows={2}
@@ -4573,30 +4648,12 @@ export default function App() {
               }
             }}
             placeholder={`Reply as ${activeChatPersona.name}... (/i thoughts, /e event)`}
-            className={`flex-1 min-w-0 px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
+            className={`w-full px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
               isInnerThoughtCommand || isEventCommand
                 ? 'border-[#d5b35e] text-[#f5e7be]'
                 : 'border-[#63050b] focus:border-[#d5b35e] text-[#f4efe6]'
             }`}
           />
-
-          <button
-            type="submit"
-            disabled={isLoading || !input.trim()}
-            className={`px-3.5 sm:px-5 py-2.5 disabled:opacity-40 text-white font-semibold rounded-xl text-sm shrink-0 transition-colors border ${
-              isInnerThoughtCommand || isEventCommand
-                ? 'bg-[#63050b] hover:bg-[#9d0812] border-[#d5b35e]/60 text-[#d5b35e]'
-                : 'bg-[#9d0812] hover:bg-[#63050b] border-[#d5b35e]/35'
-            }`}
-          >
-            {isLoading
-              ? '...'
-              : isInnerThoughtCommand
-                ? 'Peek'
-                : isEventCommand
-                  ? 'Event'
-                  : 'Send'}
-          </button>
         </div>
       </form>
 
