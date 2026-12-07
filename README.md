@@ -1,3 +1,16 @@
+# Dark Chat
+
+A local-first interactive roleplay and storytelling web application powered by the **OpenRouter API**, built with React, TypeScript, Vite, Tailwind CSS v4, and IndexedDB (via Dexie). All characters, messages, personas, custom models, and settings are stored locally in the user's browser.
+
+> **Vibe Coding Disclaimer:** This project was vibe coded using **Gemini** and **Google AI Studio**. Please review and test any changes carefully when adapting or deploying it.
+
+* **Live Hosted Demo:** [https://ashthedreamchaser.com/dark-chat/](https://ashthedreamchaser.com/dark-chat/)
+* **Runnable StackBlitz Workspace:** [https://stackblitz.com/edit/browser-openrouter-ai-chat-gfedpqxl?file=src%2FApp.tsx](https://stackblitz.com/edit/browser-openrouter-ai-chat-gfedpqxl?file=src%2FApp.tsx)
+* **GitHub Repository:** [https://github.com/MariannaJan/browser-openrouter-ai-chat](https://github.com/MariannaJan/browser-openrouter-ai-chat)
+
+---
+
+## Features
 
 * **Local-First Browser Storage:** Uses Dexie (IndexedDB) and `localStorage` so stories, characters, personas, and settings persist in the browser with no backend server required.
 * **Multi-Character & Branching Workflows:** Create, edit, search, duplicate (fresh setup), or fork conversations from any message into a new branch.
