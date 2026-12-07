@@ -1,101 +1,63 @@
-#### browser-openrouter-ai-chat
 
-A lightweight, zero-backend AI character chat and interactive story web app powered by [OpenRouter](https://openrouter.ai/) and browser IndexedDB.
+* **Local-First Browser Storage:** Uses Dexie (IndexedDB) and `localStorage` so stories, characters, personas, and settings persist in the browser with no backend server required.
+* **Multi-Character & Branching Workflows:** Create, edit, search, duplicate (fresh setup), or fork conversations from any message into a new branch.
+* **Player Personas:** Create multiple player personas (name, gender, personality, appearance, background), set a default persona, and assign specific personas per character.
+* **Chat Styles & Per-Style Models:** Switch between `Casual`, `Romance`, `Story`, and `Dark` styles, each with its own customizable style prompt and assigned OpenRouter model (including built-in free models and saved custom models / `@preset/...` slugs).
+* **Roleplay Commands & Streaming Replies:** Supports real-time streaming responses, inline editing and regeneration of the latest assistant reply, copy-to-clipboard, `/i` for character inner thoughts, `/e` for introducing in-world story events, and optional persona-tailored suggested replies.
+* **Story Journal & Persistent Memories:** Combines a sliding context window, up to 3 persistent canon memories per character, and a rolling **Story Journal** (manual or automatic batch updates using a configurable summary model).
+* **Prompt Caching Support:** Orders system prompt blocks from least mutable to most mutable, supports sticky per-character session IDs, and includes an explicit `cache_control` (`ephemeral`) toggle.
+* **Import & Export:** Export full JSON backups, selected characters (with chats/journals or setup-only), or active chat transcripts as `.txt` or `.md`, and import JSON backups or character sets.
 
-Built with React, TypeScript, Vite, and Tailwind CSS, it compiles into plain static files that you can drop into any existing website (including WordPress subfolders, static hosts, or shared hosting)—with **zero server setup** and **zero server-side data storage**.
+---
 
-#### Try It Live
-
-- **Live Hosted Example:** [Dark Chat on AshTheDreamChaser](https://ashthedreamchaser.com/dark-chat/)
-- **Instant Browser Workspace (StackBlitz):** [Open in StackBlitz](https://stackblitz.com/edit/browser-openrouter-ai-chat?file=README.md)
-- **Requirements:** An [OpenRouter API key](https://openrouter.ai/keys) (works with $0 using OpenRouter's :free models, or any paid model/preset).
-
-#### Key Features
-
-- **100% Client-Side & Private (BYOK):** API keys stay in localStorage and all characters, chat logs, journals, and custom models stay inside the user's browser (IndexedDB via Dexie) with automatic navigator.storage.persist() protection.
-- **Multiple Character Sheets:** Create, edit, and switch between character profiles with dedicated fields for **Name**, **Gender**, **Personality**, **Appearance**, **Setting**, and **Opening Greeting**.
-- **Global User Persona (My Persona):** Define your own character profile so every AI character reacts consistently to your name, gender, personality, and appearance.
-- **Rolling Story Journal & Sliding Context Window:** Automatically summarizes older events into a multi-paragraph narrative chronicle while sending only the journal + recent messages (8, 12, 20, or All) to keep token usage low over long conversations.
-- **Character Inner Thoughts (✦ /i):** Tap ✦ /i (or type /i [optional focus]) to peek into the character's private first-person thoughts inside a dedicated bubble without interrupting dialogue.
-- **Persona-Tailored Suggested Replies:** Generates 2 contrasting next-turn reply options above the input box after each AI response (toggleable in **Settings**; typing overrides them).
-- **Rich Roleplay Formatting:** Automatically renders _actions_ in muted italics and "dialogue" in **bold** during real-time streaming and in saved history.
-- **Custom Model Manager:** Includes built-in :free OpenRouter models plus an IndexedDB-backed model manager to add or remove any OpenRouter model slug or @preset/..., with separate model selection for main chat and journal summaries.
-- **Full JSON Backup & Restore:** Export or import (merge/replace) your entire character library, chat history, custom models, persona, and settings as a single .json file.
-- **Mobile-First & Installable PWA:** Designed with dynamic viewport sizing (h-dvh), iOS zoom prevention, and PWA manifest/service worker support for **Add to Home Screen** on iOS and Android.
-
-#### Run Locally
+## Running Locally
 
 1. **Clone the repository:**
-
-```bash
-
-git clone https://github.com/YOUR_USERNAME/browser-openrouter-ai-chat.git
-cd browser-openrouter-ai-chat
-```
-
+   ```bash
+   git clone https://github.com/MariannaJan/browser-openrouter-ai-chat.git
+   cd browser-openrouter-ai-chat
+   ```
 2. **Install dependencies:**
-
-```bash
-
-npm install
-```
-
-
+   ```bash
+   npm install
+   ```
 3. **Start the development server:**
+   ```bash
+   npm run dev
+   ```
+4. **Build for production:**
+   ```bash
+   npm run build
+   ```
+5. **Connect OpenRouter:** Open the app, complete persona setup, and add your OpenRouter API key (`sk-or-v1-...`) in **Models** (stored locally in your browser).
 
-```bash
+---
 
-npm run dev
-```
+## Customization
 
-4. Open the local URL shown in your terminal, open **☰ → API KEY**, paste your OpenRouter API key, and start chatting.
+### 1. Theme & Typography (`src/index.css` & `src/App.css`)
 
-#### Host on Your Own Website
+* `src/index.css` imports Tailwind CSS v4 (`@import "tailwindcss";`) and defines `@theme` font tokens (`--font-sans` set to `"Inter"` and `--font-serif` set to `"Lora"`), along with base `body` styles.
+* `src/App.css` holds component and layout styles.
+* To re-theme the app for your own site, update your `@theme` color/font tokens in `src/index.css` and component rules in `src/App.css` while keeping `App.tsx` logic intact.
 
-Because the app has no backend, you can host it on any web server (Apache/Nginx, cPanel, OVH, Cloudflare Pages, Netlify, Vercel, or GitHub Pages).
+### 2. Default Characters & Setting Presets (JSON Files)
 
-#### Option A: Host on a Root Domain or Subdomain
+On initial seeding (or when restoring defaults with original characters), the app looks for optional JSON configuration files in the public root (`./`) and falls back to built-in defaults if absent:
 
-1. Run the production build:
+* **`default-characters.json`**: Provide an object containing a `characters` array (and optional `customSettingPresets`, plus `exportType: "characters-with-chats"` and `messages` if you want to seed initial chats/journals).
+* **`default-setting-presets.json`**: Provide an array of custom setting presets (or an object with `customSettingPresets` / `settingPresets`), each with `id`, `name`, and `description`.
 
-```bash
+**Tip — Creating JSON files from a running app:**
+Set up your characters, custom setting presets, and (optionally) initial chats in a running instance of Dark Chat, open **Menu → Export / Import → Export**, choose **Export Chosen Characters** (as **Characters + Chats & Journal** or **Character Setups Only**), download the `.json` file, and place it in your project's public/static directory as `default-characters.json` (extracting `customSettingPresets` into `default-setting-presets.json` if you want standalone default setting presets). *Note: API keys are never included in exports.*
 
-npm run build
-```
+---
 
-2. Upload the **contents** of the generated dist/ folder to your web root.
+## Adding Dark Chat to Your Own Website
 
-#### Option B: Host in a Subfolder (e.g., yourdomain.com/dark-chat/ alongside WordPress)
+Because Dark Chat is a client-side Vite/React single-page app with zero backend requirement, you can host it on a subpath (such as `/dark-chat/`) or embed it:
 
-1. Set base in vite.config.ts to match your target subfolder:
-
-```ts
-
-export default defineConfig({
-base: '/dark-chat/',
-plugins: [react(), tailwindcss()],
-});
-
-```
-
-2. Ensure index.html and public/manifest.webmanifest use relative paths (./manifest.webmanifest, ./sw.js, "start_url": "./", "scope": "./").
-3. Run npm run build and upload the **contents** of dist/ into your /dark-chat/ directory.
-4. _(Apache / WordPress hosts)_ Add a .htaccess file inside your /dark-chat/ folder so WordPress rewrite rules do not intercept the app:
-
-apache
-
-DirectoryIndex index.html
-RewriteEngine Off
-
-**Note:** Serve the app over **HTTPS** so mobile browsers allow PWA installation and persistent IndexedDB storage.
-
-#### Tech Stack
-
-- **Framework:** React 19 + TypeScript + Vite
-- **Styling:** Tailwind CSS v4 (@tailwindcss/vite)
-- **Local Database:** [Dexie.js](https://dexie.org/) (IndexedDB)
-- **LLM API:** [OpenRouter Chat Completions API](https://openrouter.ai/docs) (client-side SSE streaming)
-
-#### License
-
-MIT — feel free to fork, customize, and embed it into your own projects.
+1. **Configure the base path (for subpath hosting):** In `vite.config.ts`, set `base: '/dark-chat/'` (or your target subpath) so relative assets and `./default-characters.json` / `./default-setting-presets.json` resolve properly under that path.
+2. **Build the static bundle:** Run `npm run build` to generate the production files (typically in `dist/`).
+3. **Deploy to your web server:** Upload the built files to your target folder (for example, `https://yourdomain.com/dark-chat/`) over HTTPS.
+4. **Embed or link:** Link directly to your hosted route or embed it via an `<iframe>` on a page of your site. Keep in mind that users supply their own OpenRouter API keys in their browser, and stories stay in each visitor's local browser storage.
