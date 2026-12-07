@@ -1,0 +1,10 @@
+{
+  "customSettingPresets": [
+    {
+      "id": "gothic-noir",
+      "name": "Gothic Noir",
+      "description": "Shadowed cathedral cities, velvet-draped speakeasies, rain-washed cobblestones, and whispered blood oaths beneath dim gaslight and crimson neon.",
+      "isCustom": true
+    }
+  ]
+}

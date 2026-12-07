@@ -1,147 +1,75 @@
 import React, { useState, useEffect, useRef } from 'react';
 import Dexie, { type Table } from 'dexie';
+import './App.css';
+import {
+  BUILTIN_SETTING_PRESETS,
+  CHAT_STYLE_IDS,
+  CHAT_STYLE_PRESETS,
+  DEFAULT_CHAT_STYLE,
+  DEFAULT_SETTING_PRESET_ID,
+  FIELD_LIMITS,
+  FREE_MODELS,
+  type CharacterProfile,
+  type ChatApiContent,
+  type ChatMessage,
+  type ChatStyleId,
+  type CustomModel,
+  type ExportImportTab,
+  type ExportPayloadType,
+  type FailedTurnState,
+  type Gender,
+  type ImportMode,
+  type OpenRouterChatCompletionResponse,
+  type ParsedImportPreview,
+  type PromptContentPart,
+  type SettingPreset,
+  type StyleConfigs,
+  type UserPersona,
+} from './types/chat';
+import {
+  buildDefaultStyleConfigs,
+  buildDerivedCharacterName,
+  downloadFileContent,
+  fetchDefaultSettingPresetsFromConfig,
+  getAllSettingPresets,
+  getModelDisplayName,
+  getOrCreateCharacterJournalSessionId,
+  getOrCreateCharacterSessionId,
+  isFreeModelId,
+  normalizeCustomSettingPresets,
+  normalizeMemories,
+  parseSuggestionsResponse,
+  remapImportedJournalLastMessageId,
+  resolveCharacterSetting,
+  resolveChatStyle,
+  sanitizeExportFilename,
+  stripTrailingInnerThoughts,
+} from './utils/roleplayHelpers';
 
-// --- 1. Types & Interfaces ---
-export type Gender = 'Male' | 'Female';
-export type ChatStyleId = 'casual' | 'romance' | 'story' | 'dark';
-export type BuiltinSettingPresetId =
-  | 'contemporary'
-  | 'paranormal'
-  | 'fantasy'
-  | 'sci-fi'
-  | 'victorian'
-  | 'cyberpunk'
-  | 'post-apo';
-
-export interface SettingPreset {
-  id: string;
-  name: string;
-  description: string;
-  isCustom?: boolean;
-}
-
-export interface StyleConfig {
-  model: string;
-  prompt: string;
-}
-
-export type StyleConfigs = Record<ChatStyleId, StyleConfig>;
-
-export interface PromptContentPart {
-  type: 'text';
-  text: string;
-  cache_control?: { type: 'ephemeral' };
-}
-
-export type ChatApiContent = string | PromptContentPart[];
-
-interface OpenRouterChoiceMessage {
-  content?: string | null;
-  reasoning?: string | null;
-  delta?: {
-    content?: string | null;
-  };
-}
-
-interface OpenRouterChoice {
-  message?: OpenRouterChoiceMessage;
-  delta?: {
-    content?: string | null;
-  };
-  finish_reason?: string | null;
-}
-
-interface OpenRouterErrorPayload {
-  message?: string;
-}
-
-interface OpenRouterChatCompletionResponse {
-  choices?: OpenRouterChoice[];
-  error?: OpenRouterErrorPayload;
-}
-
-export interface CharacterProfile {
-  id?: number;
-  name: string;
-  gender: Gender;
-  personality: string;
-  appearance: string;
-  setting: string;
-  settingPresetId?: string;
-  history?: string;
-  memories?: [string, string, string];
-  greeting: string;
-  chatStyle?: ChatStyleId;
-  personaId?: number;
-  journal?: string;
-  journalLastMessageId?: number;
-  journalUpdatedAt?: number;
-  createdAt: number;
-}
-
-export interface UserPersona {
-  id?: number;
-  name: string;
-  gender: Gender;
-  personality: string;
-  appearance: string;
-  isDefault: boolean;
-  createdAt: number;
-}
-
-export interface ChatMessage {
-  id?: number;
-  characterId: number;
-  role: 'user' | 'assistant';
-  type?: 'normal' | 'thought' | 'event';
-  content: string;
-  timestamp: number;
-}
-
-export interface CustomModel {
-  id?: number;
-  slug: string;
-  label?: string;
-  createdAt: number;
-}
-
-type FailedTurnState =
-  | {
-      kind: 'normal';
-      characterId: number;
-      userMessageId: number;
-      messageIndex: number;
-    }
-  | {
-      kind: 'thought';
-      characterId: number;
-      rawCommand: string;
-      thoughtFocus: string;
-    }
-  | {
-      kind: 'event';
-      characterId: number;
-      rawCommand: string;
-      eventFocus: string;
-    };
-
-type ExportPayloadType = 'full-backup' | 'characters-with-chats' | 'characters-setup-only';
-type ExportImportTab = 'export' | 'import';
-type ImportMode = 'full-backup' | 'characters-with-chats' | 'characters-setup-only';
-
-interface ParsedImportPreview {
-  fileName: string;
-  exportType: ExportPayloadType;
-  isLegacy: boolean;
-  exportedAt?: string;
-  rawData: Record<string, any>;
-  characters: any[];
-  messages: any[];
-  personas: any[];
-  customSettingPresets: SettingPreset[];
-  customModelsCount: number;
-  messageCountsByCharIndex: number[];
-}
+export type {
+  BuiltinSettingPresetId,
+  CharacterProfile,
+  ChatApiContent,
+  ChatMessage,
+  ChatStyleId,
+  CustomModel,
+  ExportImportTab,
+  ExportPayloadType,
+  FailedTurnState,
+  Gender,
+  ImportMode,
+  OpenRouterChatCompletionResponse,
+  OpenRouterChoice,
+  OpenRouterChoiceMessage,
+  OpenRouterErrorPayload,
+  ParsedImportPreview,
+  PromptContentPart,
+  SettingPreset,
+  StyleConfig,
+  StyleConfigs,
+  UserPersona,
+} from './types/chat';
+export { FIELD_LIMITS } from './types/chat';
 
 // --- 2. IndexedDB Setup via Dexie (v11) ---
 class DarkChatDatabase extends Dexie {
@@ -338,25 +266,6 @@ class DarkChatDatabase extends Dexie {
 const db = new DarkChatDatabase();
 
 // --- 3. Presets & Defaults ---
-const FREE_MODELS = [
-  {
-    id: 'openrouter/free',
-    name: 'OpenRouter Free Auto-Router (Free)',
-  },
-  {
-    id: 'google/gemma-4-26b-a4b-it:free',
-    name: 'Gemma 4 26B A4B IT (Free)',
-  },
-  {
-    id: 'google/gemma-4-31b-it:free',
-    name: 'Gemma 4 31B IT (Free)',
-  },
-  {
-    id: 'nvidia/nemotron-3.5-super-vl:free',
-    name: 'NVIDIA Nemotron 3.5 Super VL (Free)',
-  },
-];
-
 const WINDOW_SIZE_OPTIONS = [
   { value: 8, label: 'Last 8 messages (Compact)' },
   { value: 12, label: 'Last 12 messages (Default)' },
@@ -367,28 +276,6 @@ const WINDOW_SIZE_OPTIONS = [
 const JOURNAL_BATCH_THRESHOLD = 10;
 const JOURNAL_MAX_TOKENS = 3200;
 
-const CHAT_STYLE_IDS: ChatStyleId[] = ['casual', 'romance', 'story', 'dark'];
-const DEFAULT_CHAT_STYLE: ChatStyleId = 'romance';
-const DEFAULT_SETTING_PRESET_ID: BuiltinSettingPresetId = 'contemporary';
-
-function normalizeMemories(value: unknown, fallbackObj?: Record<string, unknown>): [string, string, string] {
-  if (Array.isArray(value)) {
-    return [
-      typeof value[0] === 'string' ? value[0] : '',
-      typeof value[1] === 'string' ? value[1] : '',
-      typeof value[2] === 'string' ? value[2] : '',
-    ];
-  }
-  if (fallbackObj) {
-    return [
-      typeof fallbackObj.memory1 === 'string' ? fallbackObj.memory1 : '',
-      typeof fallbackObj.memory2 === 'string' ? fallbackObj.memory2 : '',
-      typeof fallbackObj.memory3 === 'string' ? fallbackObj.memory3 : '',
-    ];
-  }
-  return ['', '', ''];
-}
-
 // --- 4. Model Prompts (Centralized & Easy to Edit) ---
 export const MODEL_PROMPTS = {
   // 1. Static Base System Prompt (Code-only safety guardrails + core roleplay mechanics)
@@ -398,85 +285,14 @@ export const MODEL_PROMPTS = {
 - Never generate content that promotes, solicits, instructs, or glorifies real-world terrorism, mass violence, extremist recruitment, self-harm, or illegal acts (such as creating weapons, explosives, or cyberattacks).
 - Within the safety boundaries above, stay strictly in character at all times without meta-commentary or out-of-character disclaimers.
 - Format all narration, actions, body language, dialogue tags, and internal sensations in *asterisks* (including mid-sentence beats like *he growls*), and spoken dialogue in "quotation marks".
+- On normal responses, respond strictly with in-character narration/actions and dialogue, and NEVER append inner thoughts, internal monologue sections, or bracketed tags (such as [... inner thoughts: ...]) unless explicitly directed to do so on that single turn.
 - Maintain continuity with the character sheet, user persona, persistent memories, and Story Journal.`,
 
   // 2. Customizable Chat Style Presets
-  STYLE_PRESETS: {
-    casual: {
-      id: 'casual',
-      label: 'Casual',
-      defaultPrompt: `Tone & Style Preferences:
-- Keep the roleplay relaxed, witty, and conversational with natural everyday banter and light pacing.
-- Focus on easy chemistry, snappy dialogue, and grounded, engaging character interactions.`,
-    },
-    romance: {
-      id: 'romance',
-      label: 'Romance',
-      defaultPrompt: `Tone & Style Preferences:
-- Favor emotionally rich, slow-burn chemistry, tender intimacy, and heightened romantic tension.
-- Highlight lingering glances, subtle vulnerability, and expressive sensory warmth while driving the scene forward naturally.`,
-    },
-    story: {
-      id: 'story',
-      label: 'Story',
-      defaultPrompt: `Tone & Style Preferences:
-- Emphasize plot-driven, cinematic worldbuilding, vivid sensory description, and dramatic narrative momentum.
-- Balance dialogue with atmospheric scene-setting, unfolding intrigue, and meaningful character stakes.`,
-    },
-    dark: {
-      id: 'dark',
-      label: 'Dark',
-      defaultPrompt: `Tone & Style Preferences:
-- Lean into intense, atmospheric dark-romance and morally complex dynamics, psychological tension, and raw emotional depth.
-- Embrace brooding suspense, sharp power interplay, and evocative sensory details while driving the scene forward naturally.`,
-    },
-  } satisfies Record<ChatStyleId, { id: ChatStyleId; label: string; defaultPrompt: string }>,
+  STYLE_PRESETS: CHAT_STYLE_PRESETS,
 
   // 3. Built-in World Setting Presets
-  SETTING_PRESETS: [
-    {
-      id: 'contemporary',
-      name: 'Contemporary',
-      description:
-        'Modern-day realistic urban and suburban world with grounded technology, contemporary institutions, and everyday social dynamics.',
-    },
-    {
-      id: 'paranormal',
-      name: 'Paranormal',
-      description:
-        'Modern world shadowed by hidden supernatural beings, secret occult mysteries, arcane undercurrents, and nocturnal danger.',
-    },
-    {
-      id: 'fantasy',
-      name: 'Fantasy',
-      description:
-        'Pre-industrial realm of living magic, ancient kingdoms, mythical creatures, and blade-and-sorcery intrigue.',
-    },
-    {
-      id: 'sci-fi',
-      name: 'Sci-Fi',
-      description:
-        'Far-future interstellar civilization of advanced starships, alien worlds, synthetic intelligence, and high-tech frontier politics.',
-    },
-    {
-      id: 'victorian',
-      name: 'Victorian',
-      description:
-        '19th-century gaslit streets, rigid aristocratic etiquette, foggy cobblestone alleys, and gothic intrigue.',
-    },
-    {
-      id: 'cyberpunk',
-      name: 'Cyberpunk',
-      description:
-        'Rain-slicked neon megacities ruled by megacorporations, black-market cybernetic augmentation, and street-level survival.',
-    },
-    {
-      id: 'post-apo',
-      name: 'Post-Apocalyptic',
-      description:
-        "Ruined wasteland after civilization's collapse, defined by scarce resources, fortified settlements, and hard-won trust.",
-    },
-  ] satisfies SettingPreset[],
+  SETTING_PRESETS: BUILTIN_SETTING_PRESETS,
 
   // Cache-optimized assembly (least mutable -> most mutable):
   // Block 1 (cached): static base + active chat style + world setting
@@ -502,6 +318,7 @@ export const MODEL_PROMPTS = {
 
     const staticAndSettingBlock = `${MODEL_PROMPTS.STATIC_BASE_SYSTEM_PROMPT.trim()}${styleSection}${settingSection}`;
 
+    const personaBackground = (persona.background || '').trim();
     const characterAndPersonaBlock = `--- ACTIVE CHARACTER SHEET ---
 Name: ${char.name}
 Gender: ${char.gender}
@@ -512,7 +329,9 @@ Personality: ${char.personality}
 Name: ${persona.name}
 Gender: ${persona.gender}
 Personality: ${persona.personality}
-Appearance: ${persona.appearance}`;
+Appearance: ${persona.appearance}${
+      personaBackground ? `\nBackground: ${personaBackground}` : ''
+    }`;
 
     const nonEmptyMemories = normalizeMemories(char.memories)
       .map((m) => m.trim())
@@ -586,7 +405,7 @@ Appearance: ${persona.appearance}`;
     personaName: string,
     thoughtFocus?: string
   ): string {
-    return `[OOC Narrator Direction: Pause the external dialogue. Write ONLY ${charName}'s private, unspoken inner thoughts right now in first-person ("I"), reacting to ${personaName} and the current moment. Do NOT speak aloud or perform external actions.${
+    return `[OOC Narrator Direction (THIS TURN ONLY): Pause the external dialogue. Write ONLY ${charName}'s private, unspoken inner thoughts right now in first-person ("I"), reacting to ${personaName} and the current moment. Do NOT speak aloud or perform external actions. This direction applies strictly to this single response and does NOT establish a new format for subsequent normal replies.${
       thoughtFocus ? ` Focus specifically on: ${thoughtFocus}` : ''
     }]`;
   },
@@ -660,11 +479,14 @@ What to Omit:
     const effectiveStylePrompt = (stylePrompt.trim() || stylePreset.defaultPrompt).trim();
     const settingDesc = setting.description.trim();
 
+    const personaBackground = (persona.background || '').trim();
     const staticSections: string[] = [
       `Write 2 contrasting, in-character first-person ("I") replies for the player reacting to the character's latest message (1-3 sentences each). Use *asterisks* for physical actions and "quotes" for spoken dialogue. Wrap strictly in <option1>...</option1> and <option2>...</option2> with no intro or outro text.`,
       `Chat Style (${stylePreset.label}): ${effectiveStylePrompt}`,
       ...(settingDesc ? [`Setting (${setting.name || 'Custom Setting'}): ${settingDesc}`] : []),
-      `Player Persona: ${persona.name} (${persona.gender}; Personality: ${persona.personality}; Appearance: ${persona.appearance})`,
+      `Player Persona: ${persona.name} (${persona.gender}; Personality: ${persona.personality}; Appearance: ${persona.appearance}${
+        personaBackground ? `; Background: ${personaBackground}` : ''
+      })`,
       `Character: ${char.name} (${char.gender}; Personality: ${char.personality}; Appearance: ${char.appearance})`,
     ];
 
@@ -750,7 +572,7 @@ const FALLBACK_EMPTY_PERSONA: UserPersona = {
 };
 
 // --- 5. Helper Components & Parsers ---
-function FormattedRoleplayText({
+function FormattedInlineRoleplaySegments({
   text,
   isUser = false,
   isThought = false,
@@ -769,7 +591,7 @@ function FormattedRoleplayText({
 
           if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
             return (
-              <em key={index} className="italic font-normal text-[#f3e3b3]/85">
+              <em key={index} className="dc-prose-user-action">
                 {part.slice(1, -1)}
               </em>
             );
@@ -780,7 +602,7 @@ function FormattedRoleplayText({
           }
 
           return (
-            <strong key={index} className="font-bold text-white">
+            <strong key={index} className="dc-prose-user-dialogue">
               {part}
             </strong>
           );
@@ -789,12 +611,12 @@ function FormattedRoleplayText({
     );
   }
 
-  // Model-generated content: spoken quotes are bold bright text; everything else
+  // Model-generated content: spoken quotes are bold bright ivory/white; everything else
   // (whether wrapped in *asterisks* or written as un-asterisked narration/tags)
-  // is treated as action/narration in muted gold italic.
+  // is treated as action/narration in warm high-contrast antique gold italic.
   const quoteSegments = text.split(/("[^"]+"|“[^”]+”)/g);
-  const actionClass = isThought ? 'text-[#d5b35e]/85' : 'text-[#d5b35e]/75';
-  const dialogueClass = isThought ? 'text-[#f5e7be]' : 'text-white';
+  const actionClass = isThought ? 'dc-prose-thought-action' : 'dc-prose-ai-action';
+  const dialogueClass = isThought ? 'dc-prose-thought-dialogue' : 'font-bold text-white';
 
   return (
     <>
@@ -807,7 +629,7 @@ function FormattedRoleplayText({
 
         if (isQuotedDialogue) {
           return (
-            <strong key={segIdx} className={`font-bold ${dialogueClass}`}>
+            <strong key={segIdx} className={dialogueClass}>
               {segment}
             </strong>
           );
@@ -830,7 +652,7 @@ function FormattedRoleplayText({
               if (!displayActionText) return null;
 
               return (
-                <em key={subIdx} className={`italic font-normal ${actionClass}`}>
+                <em key={subIdx} className={actionClass}>
                   {displayActionText}
                 </em>
               );
@@ -842,191 +664,126 @@ function FormattedRoleplayText({
   );
 }
 
-const SUGGESTION_ECHO_FILTER_REGEX =
-  /json\s*array|distinct\s+repl|quotation\s+marks|<\/?option|reply\s+options|as\s+an\s+ai|creative\s+fiction\s+assistant|output\s+only\s+the\s+requested|no\s+intro\s+or\s+outro\s+text|contrasting,\s+in-character\s+first-person/i;
+function FormattedRoleplayText({
+  text,
+  isUser = false,
+  isThought = false,
+}: {
+  text: string;
+  isUser?: boolean;
+  isThought?: boolean;
+}) {
+  const paragraphs = text
+    .split(/\r?\n[ \t]*\r?\n+/)
+    .map((p) => p.replace(/^\n+|\n+$/g, ''))
+    .filter((p) => p.length > 0);
 
-function parseSuggestionsResponse(rawText: string): string[] {
-  if (!rawText) return [];
+  const safeParagraphs = paragraphs.length > 0 ? paragraphs : [text];
 
-  const option1Matches = [...rawText.matchAll(/<option1>([\s\S]*?)<\/option1>/gi)];
-  const option2Matches = [...rawText.matchAll(/<option2>([\s\S]*?)<\/option2>/gi)];
-
-  const candidates = [
-    option1Matches[option1Matches.length - 1]?.[1],
-    option2Matches[option2Matches.length - 1]?.[1],
-  ];
-  const validOptions: string[] = [];
-
-  for (const rawOption of candidates) {
-    if (!rawOption) continue;
-
-    let cleaned = rawOption.trim();
-    if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
-      cleaned = cleaned.slice(1, -1).trim();
-    } else {
-      cleaned = cleaned.replace(/^\[+|\]+$/g, '').trim();
-    }
-
-    if (cleaned.length < 6) continue;
-    if (SUGGESTION_ECHO_FILTER_REGEX.test(cleaned)) continue;
-
-    if (!validOptions.includes(cleaned)) {
-      validOptions.push(cleaned);
-    }
-  }
-
-  return validOptions;
+  return (
+    <span className="block space-y-3">
+      {safeParagraphs.map((para, pIdx) => (
+        <span key={pIdx} className="block whitespace-pre-wrap break-words">
+          <FormattedInlineRoleplaySegments
+            text={para}
+            isUser={isUser}
+            isThought={isThought}
+          />
+        </span>
+      ))}
+    </span>
+  );
 }
 
-function getModelDisplayName(
-  modelId: string,
-  customModelsList: CustomModel[]
-): string {
-  const freeMatch = FREE_MODELS.find((m) => m.id === modelId);
-  if (freeMatch) return freeMatch.name;
 
-  const customMatch = customModelsList.find((cm) => cm.slug === modelId);
-  if (customMatch) {
-    return customMatch.label ? `${customMatch.label} (${customMatch.slug})` : customMatch.slug;
-  }
 
-  return modelId;
+function FieldCharCounter({
+  length,
+  max,
+  className = '',
+}: {
+  length: number;
+  max: number;
+  className?: string;
+}) {
+  const isAtLimit = length >= max;
+  const isNearLimit = !isAtLimit && length >= Math.ceil(max * 0.9);
+  const toneClass = isAtLimit
+    ? 'dc-counter-limit'
+    : isNearLimit
+      ? 'text-dc-gold'
+      : 'text-dc-ink/55';
+
+  return (
+    <span
+      className={`text-[11px] font-mono tabular-nums shrink-0 transition-colors ${toneClass} ${className}`}
+    >
+      {length}/{max}
+    </span>
+  );
 }
 
-function resolveChatStyle(value?: unknown): ChatStyleId {
-  if (typeof value === 'string' && CHAT_STYLE_IDS.includes(value as ChatStyleId)) {
-    return value as ChatStyleId;
-  }
-  return DEFAULT_CHAT_STYLE;
-}
-
-function buildDefaultStyleConfigs(fallbackModel: string): StyleConfigs {
-  return {
-    casual: {
-      model: fallbackModel,
-      prompt: MODEL_PROMPTS.STYLE_PRESETS.casual.defaultPrompt,
-    },
-    romance: {
-      model: fallbackModel,
-      prompt: MODEL_PROMPTS.STYLE_PRESETS.romance.defaultPrompt,
-    },
-    story: {
-      model: fallbackModel,
-      prompt: MODEL_PROMPTS.STYLE_PRESETS.story.defaultPrompt,
-    },
-    dark: {
-      model: fallbackModel,
-      prompt: MODEL_PROMPTS.STYLE_PRESETS.dark.defaultPrompt,
-    },
-  };
-}
-
-function generateSessionSuffix(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function getOrCreateCharacterSessionId(charId: number): string {
-  const storageKey = `dc_session_id_${charId}`;
-  const existing = localStorage.getItem(storageKey);
-  if (existing && existing.trim()) {
-    return existing;
-  }
-  const created = `dc-c${charId}-${generateSessionSuffix()}`;
-  localStorage.setItem(storageKey, created);
-  return created;
-}
-
-function getOrCreateCharacterJournalSessionId(charId: number): string {
-  const storageKey = `dc_journal_session_id_${charId}`;
-  const existing = localStorage.getItem(storageKey);
-  if (existing && existing.trim()) {
-    return existing;
-  }
-  const created = `dc-j${charId}-${generateSessionSuffix()}`;
-  localStorage.setItem(storageKey, created);
-  return created;
-}
-
-function getAllSettingPresets(customPresets: SettingPreset[]): SettingPreset[] {
-  return [...MODEL_PROMPTS.SETTING_PRESETS, ...customPresets];
-}
-
-function resolveCharacterSetting(
-  char: Pick<CharacterProfile, 'settingPresetId' | 'setting'>,
-  customPresets: SettingPreset[]
-): { id: string; name: string; description: string; isCustom: boolean } {
-  const allPresets = getAllSettingPresets(customPresets);
-  if (char.settingPresetId) {
-    const matched = allPresets.find((p) => p.id === char.settingPresetId);
-    if (matched) {
-      return {
-        id: matched.id,
-        name: matched.name,
-        description: matched.description,
-        isCustom: Boolean(matched.isCustom),
-      };
-    }
-  }
-
-  const legacyText = (char.setting || '').trim();
-  if (legacyText) {
-    const exactMatch = allPresets.find((p) => p.description.trim() === legacyText);
-    if (exactMatch) {
-      return {
-        id: exactMatch.id,
-        name: exactMatch.name,
-        description: exactMatch.description,
-        isCustom: Boolean(exactMatch.isCustom),
-      };
-    }
-    return {
-      id: '',
-      name: 'Custom Setting',
-      description: legacyText,
-      isCustom: true,
-    };
-  }
-
-  const fallback = MODEL_PROMPTS.SETTING_PRESETS[0];
-  return {
-    id: fallback.id,
-    name: fallback.name,
-    description: fallback.description,
-    isCustom: false,
-  };
-}
-
-function normalizeCustomSettingPresets(rawList: unknown): SettingPreset[] {
-  if (!Array.isArray(rawList)) return [];
-  const seen = new Set<string>();
-  const valid: SettingPreset[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rawId = typeof (item as any).id === 'string' ? (item as any).id.trim() : '';
-    const rawName = typeof (item as any).name === 'string' ? (item as any).name.trim() : '';
-    const rawDesc =
-      typeof (item as any).description === 'string' ? (item as any).description.trim() : '';
-    if (!rawId || !rawName || !rawDesc) continue;
-    if (MODEL_PROMPTS.SETTING_PRESETS.some((bp) => bp.id === rawId)) continue;
-    if (seen.has(rawId)) continue;
-    seen.add(rawId);
-    valid.push({
-      id: rawId,
-      name: rawName,
-      description: rawDesc,
-      isCustom: true,
-    });
-  }
-  return valid;
+function OpenRouterFreeKeyGuide() {
+  return (
+    <div className="p-3.5 bg-dc-bg border border-dc-gold/35 rounded-xl space-y-2.5 text-xs text-dc-ink/85">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-dc-gold">Get a free OpenRouter API key</span>
+        <a
+          href="https://openrouter.ai/keys"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="px-2.5 py-1 rounded-lg bg-dc-burgundy hover:bg-dc-crimson text-dc-cream hover:text-white border border-dc-gold/45 text-[11px] font-semibold transition-colors shrink-0"
+        >
+          Open openrouter.ai/keys ↗
+        </a>
+      </div>
+      <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-dc-ink/80 leading-relaxed">
+        <li>
+          Open{' '}
+          <a
+            href="https://openrouter.ai/keys"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-dc-gold underline underline-offset-2 hover:text-white"
+          >
+            openrouter.ai/keys
+          </a>{' '}
+          and sign in or create a free OpenRouter account.
+        </li>
+        <li>
+          Click <strong className="text-white">Create Key</strong>, give it a name (e.g.,{' '}
+          <code className="px-1 py-0.5 rounded bg-dc-surface text-dc-gold font-mono text-[10px]">
+            Dark Chat
+          </code>
+          ), and copy the generated{' '}
+          <code className="px-1 py-0.5 rounded bg-dc-surface text-dc-gold font-mono text-[10px]">
+            sk-or-v1-...
+          </code>{' '}
+          key.
+        </li>
+        <li>
+          Paste it above—free models (
+          <code className="px-1 py-0.5 rounded bg-dc-surface text-dc-gold font-mono text-[10px]">
+            openrouter/free
+          </code>{' '}
+          and free Gemma / Nemotron models) are already selected by default so you can chat right
+          away at no cost.
+        </li>
+      </ol>
+    </div>
+  );
 }
 
 // --- 6. Main App Component ---
 export default function App() {
   // API & Settings State
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('dc_api_key') || '');
+  const [isApiOnboardingOpen, setIsApiOnboardingOpen] = useState(false);
+  const [apiOnboardingKeyDraft, setApiOnboardingKeyDraft] = useState('');
+  const [apiOnboardingError, setApiOnboardingError] = useState('');
+  const [showApiOnboardingKeyText, setShowApiOnboardingKeyText] = useState(false);
+  const [showModelsApiKeyText, setShowModelsApiKeyText] = useState(false);
+  const [isModelsKeyGuideExpanded, setIsModelsKeyGuideExpanded] = useState(false);
   const [styleConfigs, setStyleConfigs] = useState<StyleConfigs>(() => {
     const legacyModel = localStorage.getItem('dc_model') || FREE_MODELS[0].id;
     const defaults = buildDefaultStyleConfigs(legacyModel);
@@ -1100,6 +857,7 @@ export default function App() {
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
   const [editingMessageDraft, setEditingMessageDraft] = useState('');
   const [isSavingMessageEdit, setIsSavingMessageEdit] = useState(false);
+  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [streamingReply, setStreamingReply] = useState('');
   const [streamingType, setStreamingType] = useState<'normal' | 'thought' | 'event'>('normal');
@@ -1107,6 +865,10 @@ export default function App() {
   const [error, setError] = useState('');
   const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [isPersisted, setIsPersisted] = useState<boolean | null>(null);
+  const [charSearchQuery, setCharSearchQuery] = useState('');
+  const [charMessageCounts, setCharMessageCounts] = useState<Record<number, number>>({});
+  const [isNearTranscriptBottom, setIsNearTranscriptBottom] = useState(true);
+  const [highlightFirstMessage, setHighlightFirstMessage] = useState(false);
 
   // Story Journal State
   const [isJournalModalOpen, setIsJournalModalOpen] = useState(false);
@@ -1133,6 +895,7 @@ export default function App() {
   const [personaFormGender, setPersonaFormGender] = useState<Gender>('Female');
   const [personaFormAppearance, setPersonaFormAppearance] = useState('');
   const [personaFormPersonality, setPersonaFormPersonality] = useState('');
+  const [personaFormBackground, setPersonaFormBackground] = useState('');
   const [personaFormIsDefault, setPersonaFormIsDefault] = useState(true);
   const [personaFormError, setPersonaFormError] = useState('');
 
@@ -1188,9 +951,13 @@ export default function App() {
   const [presetCreatorError, setPresetCreatorError] = useState('');
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const transcriptScrollRef = useRef<HTMLElement>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
   const suggestionAbortRef = useRef<AbortController | null>(null);
   const journalUpdatingCharIdRef = useRef<number | null>(null);
+  const copyFeedbackTimeoutRef = useRef<number | null>(null);
+  const firstHighlightTimeoutRef = useRef<number | null>(null);
 
   const activeChar = characters.find((c) => c.id === activeCharId) || null;
   const defaultPersona =
@@ -1202,10 +969,31 @@ export default function App() {
     defaultPersona ||
     FALLBACK_EMPTY_PERSONA;
   const activeStyleId = resolveChatStyle(activeChar?.chatStyle);
+  const activeHeaderModel = styleConfigs[activeStyleId]?.model || FREE_MODELS[0].id;
+  const activeHeaderModelIsFree = isFreeModelId(activeHeaderModel);
   const isCreatingNewChar = editingCharId === null;
   const trimmedInputStart = input.trimStart();
   const isInnerThoughtCommand = /^\/i(?:\s|$)/i.test(trimmedInputStart);
   const isEventCommand = !isInnerThoughtCommand && /^\/e(?:\s|$)/i.test(trimmedInputStart);
+  const normalizedCharSearch = charSearchQuery.trim().toLowerCase();
+  const filteredCharacters = normalizedCharSearch
+    ? characters.filter((char) => {
+        const styleId = resolveChatStyle(char.chatStyle);
+        const styleLabel = MODEL_PROMPTS.STYLE_PRESETS[styleId].label;
+        const resolvedSetting = resolveCharacterSetting(char, customSettingPresets);
+        const haystack = [
+          char.name,
+          char.setting,
+          resolvedSetting.name,
+          styleId,
+          styleLabel,
+          char.personality,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(normalizedCharSearch);
+      })
+    : characters;
   const selectedCustomSummaryModel =
     customModels.find((cm) => cm.slug === summaryModel) || null;
 
@@ -1257,10 +1045,238 @@ export default function App() {
     localStorage.setItem('dc_custom_setting_presets', JSON.stringify(customSettingPresets));
   }, [customSettingPresets]);
 
+  const loadDefaultSettingPresets = async (options?: {
+    replaceExisting?: boolean;
+    existingPresetsOverride?: SettingPreset[];
+  }): Promise<SettingPreset[]> => {
+    const fetchedPresets = await fetchDefaultSettingPresetsFromConfig();
+    if (options?.replaceExisting) {
+      setCustomSettingPresets(fetchedPresets);
+      return fetchedPresets;
+    }
+
+    let basePresets = options?.existingPresetsOverride;
+    if (!basePresets) {
+      try {
+        const saved = localStorage.getItem('dc_custom_setting_presets');
+        basePresets = saved ? normalizeCustomSettingPresets(JSON.parse(saved)) : [];
+      } catch {
+        basePresets = [];
+      }
+    }
+
+    const existingIds = new Set(basePresets.map((p) => p.id));
+    const newPresets = fetchedPresets.filter((p) => !existingIds.has(p.id));
+    const merged = newPresets.length > 0 ? [...basePresets, ...newPresets] : basePresets;
+
+    if (newPresets.length > 0) {
+      setCustomSettingPresets((prev) => {
+        const prevIds = new Set(prev.map((p) => p.id));
+        const toAdd = newPresets.filter((p) => !prevIds.has(p.id));
+        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+      });
+    }
+
+    return merged;
+  };
+
+  const seedDefaultCharactersFromConfig = async (options?: {
+    basePresets?: SettingPreset[];
+    defaultPersonaId?: number;
+  }): Promise<{ seededCharIds: number[]; firstCharId: number | null }> => {
+    let activePresetsPool: SettingPreset[] = options?.basePresets
+      ? [...options.basePresets]
+      : [...customSettingPresets];
+    const seededCharIds: number[] = [];
+
+    try {
+      const res = await fetch('./default-characters.json');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data === 'object' && Array.isArray(data.characters)) {
+          const configPresets = normalizeCustomSettingPresets(data.customSettingPresets);
+          if (configPresets.length > 0) {
+            const poolIds = new Set(activePresetsPool.map((p) => p.id));
+            const addedPresets = configPresets.filter((p) => !poolIds.has(p.id));
+            if (addedPresets.length > 0) {
+              activePresetsPool = [...activePresetsPool, ...addedPresets];
+              setCustomSettingPresets((prev) => {
+                const prevIds = new Set(prev.map((p) => p.id));
+                const toAdd = addedPresets.filter((p) => !prevIds.has(p.id));
+                return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+              });
+            }
+          }
+
+          const validRawChars = data.characters.filter(
+            (c: unknown): c is Record<string, any> =>
+              Boolean(c) &&
+              typeof c === 'object' &&
+              typeof (c as any).name === 'string' &&
+              (c as any).name.trim().length > 0
+          );
+
+          if (validRawChars.length > 0) {
+            const isWithChats =
+              data.exportType === 'characters-with-chats' && Array.isArray(data.messages);
+            const rawMsgs: any[] = isWithChats ? data.messages : [];
+            const msgIdMap = new Map<number, number>();
+
+            for (let i = 0; i < validRawChars.length; i += 1) {
+              const rawChar = validRawChars[i];
+              const oldCharId = rawChar.id;
+              const charName = rawChar.name.trim().slice(0, FIELD_LIMITS.characterName);
+              const charGender: Gender = rawChar.gender === 'Female' ? 'Female' : 'Male';
+              const charAppearance =
+                typeof rawChar.appearance === 'string' ? rawChar.appearance : '';
+              const charPersonality =
+                typeof rawChar.personality === 'string' ? rawChar.personality : '';
+              const charHistory = typeof rawChar.history === 'string' ? rawChar.history : '';
+              const charGreeting = typeof rawChar.greeting === 'string' ? rawChar.greeting : '';
+              const charJournal = isWithChats
+                ? typeof rawChar.journal === 'string' && rawChar.journal.trim()
+                  ? rawChar.journal
+                  : charHistory
+                : charHistory;
+
+              const resolvedSetting = resolveCharacterSetting(
+                {
+                  settingPresetId:
+                    typeof rawChar.settingPresetId === 'string'
+                      ? rawChar.settingPresetId
+                      : undefined,
+                  setting: typeof rawChar.setting === 'string' ? rawChar.setting : '',
+                },
+                activePresetsPool
+              );
+              const charMemories = normalizeMemories(rawChar.memories, rawChar);
+
+              // Ignore any personas in external config; link only to user's default persona if one exists
+              const newCharId = (await db.characters.add({
+                name: charName,
+                gender: charGender,
+                appearance: charAppearance,
+                personality: charPersonality,
+                settingPresetId: resolvedSetting.id,
+                setting: resolvedSetting.description,
+                history: charHistory,
+                memories: charMemories,
+                greeting: charGreeting,
+                chatStyle: resolveChatStyle(rawChar.chatStyle),
+                ...(options?.defaultPersonaId !== undefined
+                  ? { personaId: options.defaultPersonaId }
+                  : {}),
+                journal: charJournal,
+                journalLastMessageId: 0,
+                journalUpdatedAt:
+                  isWithChats && typeof rawChar.journalUpdatedAt === 'number'
+                    ? rawChar.journalUpdatedAt
+                    : undefined,
+                createdAt: Date.now() + i,
+              })) as number;
+
+              seededCharIds.push(newCharId);
+
+              if (isWithChats) {
+                const charMsgs =
+                  typeof oldCharId === 'number'
+                    ? rawMsgs.filter((m) => m && m.characterId === oldCharId)
+                    : validRawChars.length === 1
+                      ? rawMsgs
+                      : [];
+                const pairs: Array<{ oldId?: number; newId: number }> = [];
+                let maxNewMsgId = 0;
+
+                for (const rawMsg of charMsgs) {
+                  if (!rawMsg || typeof rawMsg !== 'object') continue;
+                  if (typeof rawMsg.content !== 'string') continue;
+                  const { id: oldMsgId, ...msgWithoutId } = rawMsg;
+                  const newMsgId = (await db.messages.add({
+                    ...msgWithoutId,
+                    role: rawMsg.role === 'user' ? 'user' : 'assistant',
+                    characterId: newCharId,
+                    type:
+                      rawMsg.type === 'thought' || rawMsg.type === 'event'
+                        ? rawMsg.type
+                        : 'normal',
+                    content: rawMsg.content,
+                    timestamp:
+                      typeof rawMsg.timestamp === 'number' ? rawMsg.timestamp : Date.now(),
+                  })) as number;
+
+                  if (typeof oldMsgId === 'number') {
+                    msgIdMap.set(oldMsgId, newMsgId);
+                  }
+                  pairs.push({
+                    oldId: typeof oldMsgId === 'number' ? oldMsgId : undefined,
+                    newId: newMsgId,
+                  });
+                  if (newMsgId > maxNewMsgId) {
+                    maxNewMsgId = newMsgId;
+                  }
+                }
+
+                const remappedLastId = remapImportedJournalLastMessageId(
+                  rawChar.journalLastMessageId,
+                  pairs,
+                  msgIdMap,
+                  maxNewMsgId,
+                  charJournal.trim(),
+                  charHistory.trim()
+                );
+                if (remappedLastId > 0) {
+                  await db.characters.update(newCharId, { journalLastMessageId: remappedLastId });
+                }
+              } else if (charGreeting.trim()) {
+                await db.messages.add({
+                  characterId: newCharId,
+                  role: 'assistant',
+                  type: 'normal',
+                  content: charGreeting.trim(),
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to built-in DEFAULT_CHARACTER when external file is absent or invalid
+    }
+
+    if (seededCharIds.length === 0) {
+      const fallbackId = (await db.characters.add({
+        ...DEFAULT_CHARACTER,
+        ...(options?.defaultPersonaId !== undefined
+          ? { personaId: options.defaultPersonaId }
+          : {}),
+        createdAt: Date.now(),
+      })) as number;
+      if (DEFAULT_CHARACTER.greeting.trim()) {
+        await db.messages.add({
+          characterId: fallbackId,
+          role: 'assistant',
+          type: 'normal',
+          content: DEFAULT_CHARACTER.greeting,
+          timestamp: Date.now(),
+        });
+      }
+      seededCharIds.push(fallbackId);
+    }
+
+    return {
+      seededCharIds,
+      firstCharId: seededCharIds[0] ?? null,
+    };
+  };
+
   // Initialize database, load characters & custom models
   useEffect(() => {
+    let cancelled = false;
+
     const initDb = async () => {
       const savedCustomModels = await db.customModels.orderBy('createdAt').toArray();
+      if (cancelled) return;
       setCustomModels(savedCustomModels);
 
       const isKnownModel = (candidate: string) =>
@@ -1284,7 +1300,11 @@ export default function App() {
         setSummaryModel(FREE_MODELS[1].id);
       }
 
+      const mergedPresets = await loadDefaultSettingPresets({ replaceExisting: false });
+      if (cancelled) return;
+
       let allPersonas = await db.personas.orderBy('createdAt').toArray();
+      if (cancelled) return;
       if (allPersonas.length > 0) {
         const defaults = allPersonas.filter((p) => p.isDefault);
         if (defaults.length !== 1) {
@@ -1298,6 +1318,7 @@ export default function App() {
             }
           }
           allPersonas = await db.personas.orderBy('createdAt').toArray();
+          if (cancelled) return;
         }
       }
       setPersonas(allPersonas);
@@ -1307,27 +1328,38 @@ export default function App() {
         allPersonas.find((p) => p.isDefault) || allPersonas[0] || null;
 
       let allChars = await db.characters.orderBy('createdAt').toArray();
-      if (allChars.length === 0) {
-        const newId = await db.characters.add({
-          ...DEFAULT_CHARACTER,
-          ...(resolvedDefaultPersona?.id !== undefined
-            ? { personaId: resolvedDefaultPersona.id }
-            : {}),
-          createdAt: Date.now(),
+      if (cancelled) return;
+
+      const defaultsAlreadySeeded = localStorage.getItem('dc_defaults_seeded') === 'true';
+      if (!defaultsAlreadySeeded && allChars.length === 0) {
+        await seedDefaultCharactersFromConfig({
+          basePresets: mergedPresets,
+          defaultPersonaId: resolvedDefaultPersona?.id,
         });
-        await db.messages.add({
-          characterId: newId,
-          role: 'assistant',
-          type: 'normal',
-          content: DEFAULT_CHARACTER.greeting,
-          timestamp: Date.now(),
-        });
+        localStorage.setItem('dc_defaults_seeded', 'true');
+        if (cancelled) return;
         allChars = await db.characters.orderBy('createdAt').toArray();
+        if (cancelled) return;
+      } else if (allChars.length > 0 && !defaultsAlreadySeeded) {
+        localStorage.setItem('dc_defaults_seeded', 'true');
       }
+
+      const counts: Record<number, number> = {};
+      try {
+        const allMsgs = await db.messages.toArray();
+        for (const msg of allMsgs) {
+          counts[msg.characterId] = (counts[msg.characterId] || 0) + 1;
+        }
+      } catch {
+        // Ignore count read errors on startup
+      }
+      if (cancelled) return;
+      setCharMessageCounts(counts);
+
       setCharacters(allChars);
       const savedCharId = Number(localStorage.getItem('dc_active_char_id'));
       const found = allChars.find((c) => c.id === savedCharId);
-      setActiveCharId(found?.id ?? allChars[0].id ?? null);
+      setActiveCharId(found?.id ?? allChars[0]?.id ?? null);
 
       if (allPersonas.length === 0) {
         setEditingPersonaId(null);
@@ -1335,6 +1367,7 @@ export default function App() {
         setPersonaFormGender('Female');
         setPersonaFormAppearance('');
         setPersonaFormPersonality('');
+        setPersonaFormBackground('');
         setPersonaFormIsDefault(true);
         setPersonaFormError('');
         setIsPersonaOnboardingRequired(true);
@@ -1342,6 +1375,40 @@ export default function App() {
       }
     };
     initDb();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Refresh character message counts when drawer opens; reset search when closed
+  useEffect(() => {
+    if (isDrawerOpen) {
+      db.messages
+        .toArray()
+        .then((allMsgs) => {
+          const counts: Record<number, number> = {};
+          for (const msg of allMsgs) {
+            counts[msg.characterId] = (counts[msg.characterId] || 0) + 1;
+          }
+          setCharMessageCounts(counts);
+        })
+        .catch(() => {});
+    } else {
+      setCharSearchQuery('');
+    }
+  }, [isDrawerOpen]);
+
+  // Cleanup copy & jump-highlight timeouts on unmount
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimeoutRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimeoutRef.current);
+      }
+      if (firstHighlightTimeoutRef.current !== null) {
+        window.clearTimeout(firstHighlightTimeoutRef.current);
+      }
+    };
   }, []);
 
   // Load messages when active character changes
@@ -1355,6 +1422,8 @@ export default function App() {
     setJournalStatus('');
     setEditingMessageId(null);
     setEditingMessageDraft('');
+    setCopiedMessageKey(null);
+    setHighlightFirstMessage(false);
     setFailedTurn(null);
 
     db.messages
@@ -1364,10 +1433,51 @@ export default function App() {
       .then((msgs) => setMessages(msgs));
   }, [activeCharId]);
 
+  // Keep active character message count and transcript scroll state synced
+  useEffect(() => {
+    if (activeCharId !== null) {
+      setCharMessageCounts((prev) =>
+        prev[activeCharId] === messages.length
+          ? prev
+          : { ...prev, [activeCharId]: messages.length }
+      );
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const el = transcriptScrollRef.current;
+      if (!el) return;
+      setIsNearTranscriptBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 120);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeCharId, messages, streamingReply]);
+
   // Auto-scroll chat
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, streamingReply, isLoading, suggestions]);
+
+  // Smoothly auto-grow composer textarea from 2 rows up to ~6 rows, resetting when cleared
+  useEffect(() => {
+    const el = chatTextareaRef.current;
+    if (!el) return;
+    if (!input) {
+      el.style.height = '';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    el.style.height = 'auto';
+    const computed = window.getComputedStyle(el);
+    const lineHeight = parseFloat(computed.lineHeight) || 22;
+    const paddingTop = parseFloat(computed.paddingTop) || 0;
+    const paddingBottom = parseFloat(computed.paddingBottom) || 0;
+    const borderTop = parseFloat(computed.borderTopWidth) || 0;
+    const borderBottom = parseFloat(computed.borderBottomWidth) || 0;
+    const verticalChrome = paddingTop + paddingBottom + borderTop + borderBottom;
+    const minHeight = lineHeight * 2 + verticalChrome;
+    const maxHeight = lineHeight * 6 + verticalChrome;
+    const nextHeight = Math.min(maxHeight, Math.max(minHeight, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [input]);
 
   // --- Custom Model CRUD ---
   const assignModelToStyle = (styleId: ChatStyleId, slug: string) => {
@@ -1627,7 +1737,7 @@ export default function App() {
 
   const handleSaveManualJournal = async () => {
     if (!activeChar || activeChar.id === undefined) return;
-    const cleaned = journalDraft.trim();
+    const cleaned = journalDraft.trim().slice(0, FIELD_LIMITS.storyJournal);
     const latestMsgId = messages.reduce((max, m) => Math.max(max, m.id ?? 0), 0);
     await db.characters.update(activeChar.id, {
       journal: cleaned,
@@ -1637,6 +1747,7 @@ export default function App() {
       journalUpdatedAt: Date.now(),
     });
     await refreshCharactersState();
+    setJournalDraft(cleaned);
     setIsEditingJournal(false);
     setJournalStatus('Journal changes saved.');
   };
@@ -1943,11 +2054,15 @@ export default function App() {
         throw new Error('No response received from the model. Tap Resend to try again.');
       }
 
+      const finalContent =
+        turnType === 'normal' ? stripTrailingInnerThoughts(fullText) : fullText.trim();
+
       const assistantMsg: ChatMessage = {
         characterId: targetCharId,
         role: 'assistant',
         type: turnType,
-        content: fullText.trim(),
+        content: finalContent,
+        model: activeChatModel,
         timestamp: Date.now(),
       };
       const aiId = await db.messages.add(assistantMsg);
@@ -2267,6 +2382,360 @@ export default function App() {
     }
   };
 
+  // --- Regenerate, Copy, Fork & Duplicate Actions ---
+  const handleRegenerateLatestAssistantMessage = async (msg: ChatMessage) => {
+    if (isLoading || !activeChar || activeCharId === null || msg.role !== 'assistant' || msg.id === undefined) {
+      return;
+    }
+    const latestMsg = messages[messages.length - 1];
+    if (!latestMsg || latestMsg.id !== msg.id) return;
+
+    if (personasLoaded && personas.length === 0) {
+      openNewPersonaForm({ onboarding: true });
+      return;
+    }
+
+    if (!apiKey.trim()) {
+      setError('Please enter your OpenRouter API key first (Menu → Models).');
+      setIsApiModalOpen(true);
+      return;
+    }
+
+    const turnType: 'normal' | 'thought' | 'event' =
+      msg.type === 'thought' ? 'thought' : msg.type === 'event' ? 'event' : 'normal';
+
+    setError('');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    suggestionAbortRef.current?.abort();
+    setSuggestions([]);
+    setIsGeneratingSuggestions(false);
+
+    await db.messages.delete(msg.id);
+    const remainingHistory = messages.filter((m) => m.id !== msg.id);
+
+    let targetCharForRequest = activeChar;
+    if ((activeChar.journalLastMessageId ?? 0) >= msg.id) {
+      const rolledBackLastId = remainingHistory.reduce(
+        (maxId, m) => Math.max(maxId, m.id ?? 0),
+        0
+      );
+      await db.characters.update(activeCharId, { journalLastMessageId: rolledBackLastId });
+      targetCharForRequest = { ...activeChar, journalLastMessageId: rolledBackLastId };
+      setCharacters((prev) =>
+        prev.map((c) =>
+          c.id === activeCharId ? { ...c, journalLastMessageId: rolledBackLastId } : c
+        )
+      );
+    }
+
+    setMessages(remainingHistory);
+    setIsLoading(true);
+    setStreamingReply('');
+    setStreamingType(turnType);
+
+    const lastRemaining = remainingHistory[remainingHistory.length - 1];
+    const precedingUserMsgId =
+      turnType === 'normal' && lastRemaining?.role === 'user' ? lastRemaining.id : undefined;
+    const precedingUserMsgIdx =
+      turnType === 'normal' && lastRemaining?.role === 'user'
+        ? remainingHistory.length - 1
+        : undefined;
+
+    await executeAssistantTurn({
+      targetCharId: activeCharId,
+      targetChar: targetCharForRequest,
+      targetPersona: activeChatPersona,
+      historyForRequest: remainingHistory,
+      turnType,
+      commandFocus: '',
+      userMessageId: precedingUserMsgId,
+      userMessageIndex: precedingUserMsgIdx,
+      rawCommand: turnType === 'thought' ? '/i' : turnType === 'event' ? '/e' : undefined,
+    });
+  };
+
+  const handleCopyMessageContent = async (msgKey: string, content: string) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(content);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = content;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopiedMessageKey(msgKey);
+      if (copyFeedbackTimeoutRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimeoutRef.current);
+      }
+      copyFeedbackTimeoutRef.current = window.setTimeout(() => {
+        setCopiedMessageKey(null);
+        copyFeedbackTimeoutRef.current = null;
+      }, 1800);
+    } catch {
+      setError('Could not copy message to clipboard.');
+    }
+  };
+
+  const handleForkFromMessage = async (msgIndex: number) => {
+    if (isLoading || !activeChar || activeChar.id === undefined) return;
+    if (msgIndex < 0 || msgIndex >= messages.length) return;
+
+    const branchMessages = messages.slice(0, msgIndex + 1);
+    const forkedName = buildDerivedCharacterName(activeChar.name, ' (Fork)');
+    const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
+    const cleanMemories = normalizeMemories(
+      activeChar.memories,
+      activeChar as unknown as Record<string, unknown>
+    );
+    const charHistory = typeof activeChar.history === 'string' ? activeChar.history : '';
+    const charJournal =
+      typeof activeChar.journal === 'string' && activeChar.journal.trim()
+        ? activeChar.journal
+        : charHistory;
+    const resolvedPersonaId =
+      activeChar.personaId !== undefined && personas.some((p) => p.id === activeChar.personaId)
+        ? activeChar.personaId
+        : defaultPersona?.id;
+
+    const forkedCharId = (await db.characters.add({
+      name: forkedName,
+      gender: activeChar.gender || 'Male',
+      appearance: activeChar.appearance || '',
+      personality: activeChar.personality || '',
+      history: charHistory,
+      settingPresetId: resolvedSetting.id,
+      setting: resolvedSetting.description,
+      greeting: activeChar.greeting || '',
+      memories: cleanMemories,
+      chatStyle: resolveChatStyle(activeChar.chatStyle),
+      ...(resolvedPersonaId !== undefined ? { personaId: resolvedPersonaId } : {}),
+      journal: charJournal,
+      journalLastMessageId: 0,
+      journalUpdatedAt: activeChar.journalUpdatedAt,
+      createdAt: Date.now(),
+    })) as number;
+
+    const msgIdMap = new Map<number, number>();
+    const pairs: Array<{ oldId?: number; newId: number }> = [];
+    let maxNewMsgId = 0;
+
+    for (const m of branchMessages) {
+      const oldId = m.id;
+      const newMsgId = (await db.messages.add({
+        characterId: forkedCharId,
+        role: m.role,
+        type: m.type === 'thought' || m.type === 'event' ? m.type : 'normal',
+        content: m.content,
+        ...(m.model ? { model: m.model } : {}),
+        timestamp: m.timestamp,
+      })) as number;
+
+      if (typeof oldId === 'number') {
+        msgIdMap.set(oldId, newMsgId);
+      }
+      pairs.push({
+        oldId: typeof oldId === 'number' ? oldId : undefined,
+        newId: newMsgId,
+      });
+      if (newMsgId > maxNewMsgId) {
+        maxNewMsgId = newMsgId;
+      }
+    }
+
+    const remappedLastId = remapImportedJournalLastMessageId(
+      activeChar.journalLastMessageId,
+      pairs,
+      msgIdMap,
+      maxNewMsgId,
+      charJournal.trim(),
+      charHistory.trim()
+    );
+    if (remappedLastId > 0) {
+      await db.characters.update(forkedCharId, { journalLastMessageId: remappedLastId });
+    }
+
+    localStorage.setItem('dc_defaults_seeded', 'true');
+    setError('');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    suggestionAbortRef.current?.abort();
+    setSuggestions([]);
+    setIsGeneratingSuggestions(false);
+    setCharMessageCounts((prev) => ({ ...prev, [forkedCharId]: branchMessages.length }));
+    await refreshCharactersState();
+    setActiveCharId(forkedCharId);
+  };
+
+  const duplicateCharacterFreshSetup = async (
+    source: Pick<
+      CharacterProfile,
+      | 'name'
+      | 'gender'
+      | 'appearance'
+      | 'personality'
+      | 'history'
+      | 'settingPresetId'
+      | 'setting'
+      | 'greeting'
+      | 'memories'
+      | 'chatStyle'
+      | 'personaId'
+    >
+  ) => {
+    const copyName = buildDerivedCharacterName(source.name, ' (Copy)');
+    const cleanHistory = (source.history || '').slice(0, FIELD_LIMITS.characterHistory);
+    const cleanGreeting = (source.greeting || '').slice(0, FIELD_LIMITS.characterGreeting);
+    const resolvedSetting = resolveCharacterSetting(
+      { settingPresetId: source.settingPresetId, setting: source.setting },
+      customSettingPresets
+    );
+    const cleanMemories = normalizeMemories(
+      source.memories,
+      source as unknown as Record<string, unknown>
+    );
+    const resolvedPersonaId =
+      source.personaId !== undefined && personas.some((p) => p.id === source.personaId)
+        ? source.personaId
+        : defaultPersona?.id;
+
+    const duplicatedId = (await db.characters.add({
+      name: copyName,
+      gender: source.gender || 'Male',
+      appearance: (source.appearance || '').slice(0, FIELD_LIMITS.characterAppearance),
+      personality: (source.personality || '').slice(0, FIELD_LIMITS.characterPersonality),
+      history: cleanHistory,
+      settingPresetId: resolvedSetting.id,
+      setting: resolvedSetting.description,
+      greeting: cleanGreeting,
+      memories: cleanMemories,
+      chatStyle: resolveChatStyle(source.chatStyle),
+      ...(resolvedPersonaId !== undefined ? { personaId: resolvedPersonaId } : {}),
+      journal: cleanHistory,
+      journalLastMessageId: 0,
+      createdAt: Date.now(),
+    })) as number;
+
+    let seededCount = 0;
+    if (cleanGreeting.trim()) {
+      await db.messages.add({
+        characterId: duplicatedId,
+        role: 'assistant',
+        type: 'normal',
+        content: cleanGreeting.trim(),
+        timestamp: Date.now(),
+      });
+      seededCount = 1;
+    }
+
+    localStorage.setItem('dc_defaults_seeded', 'true');
+    setError('');
+    setFailedTurn(null);
+    setEditingMessageId(null);
+    setEditingMessageDraft('');
+    suggestionAbortRef.current?.abort();
+    setSuggestions([]);
+    setIsGeneratingSuggestions(false);
+    setCharMessageCounts((prev) => ({ ...prev, [duplicatedId]: seededCount }));
+    await refreshCharactersState();
+    setActiveCharId(duplicatedId);
+    setIsCharModalOpen(false);
+    setIsDrawerOpen(false);
+  };
+
+  const handleDuplicateFromCharacterSheet = async () => {
+    if (editingCharId === null) return;
+    const sourceChar = characters.find((c) => c.id === editingCharId);
+    if (!sourceChar) return;
+
+    const cleanName = editName.trim().slice(0, FIELD_LIMITS.characterName) || sourceChar.name;
+    const cleanAppearance = editAppearance.trim().slice(0, FIELD_LIMITS.characterAppearance);
+    const cleanPersonality = editPersonality.trim().slice(0, FIELD_LIMITS.characterPersonality);
+    const cleanHistory = editHistory.trim().slice(0, FIELD_LIMITS.characterHistory);
+    const cleanGreeting = editGreeting.trim().slice(0, FIELD_LIMITS.characterGreeting);
+
+    const allPresets = getAllSettingPresets(customSettingPresets);
+    const selectedPreset = editSettingPresetId
+      ? allPresets.find((p) => p.id === editSettingPresetId)
+      : undefined;
+    const rawSettingInput = editSetting.trim().slice(0, FIELD_LIMITS.settingDescription);
+
+    let resolvedSettingPresetId = '';
+    let resolvedSettingText = rawSettingInput;
+    if (selectedPreset) {
+      if (!rawSettingInput || rawSettingInput === selectedPreset.description.trim()) {
+        resolvedSettingPresetId = selectedPreset.id;
+        resolvedSettingText = selectedPreset.description;
+      } else {
+        resolvedSettingPresetId = '';
+        resolvedSettingText = rawSettingInput;
+      }
+    } else if (!rawSettingInput) {
+      const defaultPreset = MODEL_PROMPTS.SETTING_PRESETS[0];
+      resolvedSettingPresetId = defaultPreset.id;
+      resolvedSettingText = defaultPreset.description;
+    }
+
+    const cleanMemories: [string, string, string] = [
+      editMemories[0].trim().slice(0, FIELD_LIMITS.persistentMemory),
+      editMemories[1].trim().slice(0, FIELD_LIMITS.persistentMemory),
+      editMemories[2].trim().slice(0, FIELD_LIMITS.persistentMemory),
+    ];
+
+    const resolvedPersonaId =
+      editPersonaId !== undefined && personas.some((p) => p.id === editPersonaId)
+        ? editPersonaId
+        : defaultPersona?.id;
+
+    await duplicateCharacterFreshSetup({
+      name: cleanName,
+      gender: editGender,
+      appearance: cleanAppearance,
+      personality: cleanPersonality,
+      history: cleanHistory,
+      settingPresetId: resolvedSettingPresetId,
+      setting: resolvedSettingText,
+      greeting: cleanGreeting,
+      memories: cleanMemories,
+      chatStyle: editChatStyle,
+      personaId: resolvedPersonaId,
+    });
+  };
+
+  const handleTranscriptScroll = () => {
+    const el = transcriptScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setIsNearTranscriptBottom(distanceFromBottom < 120);
+  };
+
+  const handleJumpToFirstMessage = () => {
+    const el = transcriptScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: 0, behavior: 'smooth' });
+    setHighlightFirstMessage(true);
+    if (firstHighlightTimeoutRef.current !== null) {
+      window.clearTimeout(firstHighlightTimeoutRef.current);
+    }
+    firstHighlightTimeoutRef.current = window.setTimeout(() => {
+      setHighlightFirstMessage(false);
+      firstHighlightTimeoutRef.current = null;
+    }, 1600);
+  };
+
+  const handleJumpToLastMessage = () => {
+    const el = transcriptScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
+
   // --- Character & Setting Preset CRUD ---
   const resetPresetCreatorState = () => {
     setIsPresetCreatorOpen(false);
@@ -2290,6 +2759,7 @@ export default function App() {
     setPersonaFormGender('Female');
     setPersonaFormAppearance('');
     setPersonaFormPersonality('');
+    setPersonaFormBackground('');
     setPersonaFormIsDefault(personas.length === 0);
     setPersonaFormError('');
     setIsPersonaOnboardingRequired(onboarding);
@@ -2308,6 +2778,7 @@ export default function App() {
     setPersonaFormGender(persona.gender || 'Female');
     setPersonaFormAppearance(persona.appearance || '');
     setPersonaFormPersonality(persona.personality || '');
+    setPersonaFormBackground(persona.background || '');
     setPersonaFormIsDefault(Boolean(persona.isDefault) || personas.length <= 1);
     setPersonaFormError('');
     setIsPersonaOnboardingRequired(false);
@@ -2328,15 +2799,16 @@ export default function App() {
 
   const handleSavePersona = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = personaFormName.trim();
+    const cleanName = personaFormName.trim().slice(0, FIELD_LIMITS.personaName);
     if (!cleanName) {
       setPersonaFormError('Name is required.');
       return;
     }
     setPersonaFormError('');
 
-    const cleanAppearance = personaFormAppearance.trim();
-    const cleanPersonality = personaFormPersonality.trim();
+    const cleanAppearance = personaFormAppearance.trim().slice(0, FIELD_LIMITS.personaAppearance);
+    const cleanPersonality = personaFormPersonality.trim().slice(0, FIELD_LIMITS.personaPersonality);
+    const cleanBackground = personaFormBackground.trim().slice(0, FIELD_LIMITS.personaBackground);
     const allExisting = await db.personas.orderBy('createdAt').toArray();
 
     let savedPersonaId: number | undefined;
@@ -2355,6 +2827,7 @@ export default function App() {
         gender: personaFormGender,
         appearance: cleanAppearance,
         personality: cleanPersonality,
+        background: cleanBackground,
         isDefault: makeDefault,
         createdAt: Date.now(),
       })) as number;
@@ -2381,11 +2854,37 @@ export default function App() {
         gender: personaFormGender,
         appearance: cleanAppearance,
         personality: cleanPersonality,
+        background: cleanBackground,
         isDefault: makeDefault,
       });
     }
 
-    await refreshPersonasState();
+    const wasOnboarding = isPersonaOnboardingRequired;
+
+    const refreshedPersonas = await refreshPersonasState();
+    const savedDefaultPersona =
+      refreshedPersonas.find((p) => p.isDefault) || refreshedPersonas[0];
+    if (savedDefaultPersona?.id !== undefined) {
+      const validPersonaIds = new Set(
+        refreshedPersonas
+          .map((p) => p.id)
+          .filter((id): id is number => id !== undefined)
+      );
+      const allChars = await db.characters.toArray();
+      let linkedAnyChar = false;
+      for (const char of allChars) {
+        if (
+          char.id !== undefined &&
+          (char.personaId === undefined || !validPersonaIds.has(char.personaId))
+        ) {
+          await db.characters.update(char.id, { personaId: savedDefaultPersona.id });
+          linkedAnyChar = true;
+        }
+      }
+      if (linkedAnyChar) {
+        await refreshCharactersState();
+      }
+    }
     setIsPersonaOnboardingRequired(false);
 
     if (personaReturnToCharModal) {
@@ -2399,6 +2898,13 @@ export default function App() {
     }
 
     setIsPersonaModalOpen(false);
+
+    if (wasOnboarding && !apiKey.trim()) {
+      setApiOnboardingKeyDraft('');
+      setApiOnboardingError('');
+      setShowApiOnboardingKeyText(false);
+      setIsApiOnboardingOpen(true);
+    }
   };
 
   const handleSetDefaultPersona = async (targetPersona: UserPersona) => {
@@ -2474,6 +2980,25 @@ export default function App() {
     }
   };
 
+  const handleCancelPersonaForm = () => {
+    if (isPersonaOnboardingRequired && personas.length === 0) return;
+    if (personaReturnToCharModal) {
+      setIsPersonaModalOpen(false);
+      setPersonaReturnToCharModal(false);
+      setIsCharModalOpen(true);
+      return;
+    }
+    if (editingPersonaId === null && !isPersonaOnboardingRequired && personas.length > 0) {
+      const target =
+        (activeChatPersona.id !== undefined ? activeChatPersona : defaultPersona) || personas[0];
+      if (target) {
+        openEditPersonaForm(target);
+        return;
+      }
+    }
+    setIsPersonaModalOpen(false);
+  };
+
   const openEditCharacterModal = (char: CharacterProfile) => {
     const resolvedSetting = resolveCharacterSetting(char, customSettingPresets);
     const resolvedPersonaId =
@@ -2533,8 +3058,18 @@ export default function App() {
       const allPresets = getAllSettingPresets(customSettingPresets);
       const currentPreset = allPresets.find((p) => p.id === editSettingPresetId);
       setPresetCreatorTitle('Save as Custom Setting Preset');
-      setNewPresetName(currentPreset ? `${currentPreset.name} (Custom)` : 'Custom World');
-      setNewPresetDescription(editSetting.trim() || currentPreset?.description || '');
+      setNewPresetName(
+        (currentPreset ? `${currentPreset.name} (Custom)` : 'Custom World').slice(
+          0,
+          FIELD_LIMITS.settingPresetName
+        )
+      );
+      setNewPresetDescription(
+        (editSetting.trim() || currentPreset?.description || '').slice(
+          0,
+          FIELD_LIMITS.settingDescription
+        )
+      );
     } else {
       setPresetCreatorTitle('Create New Setting Preset');
       setNewPresetName('');
@@ -2544,8 +3079,8 @@ export default function App() {
   };
 
   const handleSaveCustomSettingPreset = () => {
-    const cleanName = newPresetName.trim();
-    const cleanDesc = newPresetDescription.trim();
+    const cleanName = newPresetName.trim().slice(0, FIELD_LIMITS.settingPresetName);
+    const cleanDesc = newPresetDescription.trim().slice(0, FIELD_LIMITS.settingDescription);
     if (!cleanName) {
       setPresetCreatorError('Please enter a preset name.');
       return;
@@ -2570,7 +3105,7 @@ export default function App() {
 
   const handleUpdateSelectedCustomPreset = async () => {
     const target = customSettingPresets.find((p) => p.id === editSettingPresetId);
-    const trimmedDesc = editSetting.trim();
+    const trimmedDesc = editSetting.trim().slice(0, FIELD_LIMITS.settingDescription);
     if (!target || !trimmedDesc) return;
 
     setCustomSettingPresets((prev) =>
@@ -2605,17 +3140,17 @@ export default function App() {
 
   const handleSaveCharacter = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = editName.trim() || 'Unnamed Character';
-    const cleanAppearance = editAppearance.trim();
-    const cleanPersonality = editPersonality.trim();
-    const cleanHistory = editHistory.trim();
-    const cleanGreeting = editGreeting.trim();
+    const cleanName = editName.trim().slice(0, FIELD_LIMITS.characterName) || 'Unnamed Character';
+    const cleanAppearance = editAppearance.trim().slice(0, FIELD_LIMITS.characterAppearance);
+    const cleanPersonality = editPersonality.trim().slice(0, FIELD_LIMITS.characterPersonality);
+    const cleanHistory = editHistory.trim().slice(0, FIELD_LIMITS.characterHistory);
+    const cleanGreeting = editGreeting.trim().slice(0, FIELD_LIMITS.characterGreeting);
 
     const allPresets = getAllSettingPresets(customSettingPresets);
     const selectedPreset = editSettingPresetId
       ? allPresets.find((p) => p.id === editSettingPresetId)
       : undefined;
-    const rawSettingInput = editSetting.trim();
+    const rawSettingInput = editSetting.trim().slice(0, FIELD_LIMITS.settingDescription);
 
     let resolvedSettingPresetId = '';
     let resolvedSettingText = rawSettingInput;
@@ -2635,9 +3170,9 @@ export default function App() {
     }
 
     const cleanMemories: [string, string, string] = [
-      editMemories[0].trim(),
-      editMemories[1].trim(),
-      editMemories[2].trim(),
+      editMemories[0].trim().slice(0, FIELD_LIMITS.persistentMemory),
+      editMemories[1].trim().slice(0, FIELD_LIMITS.persistentMemory),
+      editMemories[2].trim().slice(0, FIELD_LIMITS.persistentMemory),
     ];
 
     const resolvedPersonaId =
@@ -2672,6 +3207,7 @@ export default function App() {
           timestamp: Date.now(),
         });
       }
+      localStorage.setItem('dc_defaults_seeded', 'true');
       const updated = await db.characters.orderBy('createdAt').toArray();
       setCharacters(updated);
       setActiveCharId(newId);
@@ -2833,24 +3369,6 @@ export default function App() {
   };
 
   // --- Export & Import Helpers ---
-  const sanitizeExportFilename = (raw: string): string => {
-    const cleaned = raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    return cleaned || 'character';
-  };
-
-  const downloadFileContent = (content: string, filename: string, mimeType: string) => {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
 
   const openExportImportModal = async (initialTab: ExportImportTab = 'export') => {
     setIsMenuOpen(false);
@@ -3177,38 +3695,6 @@ export default function App() {
     }
   };
 
-  const remapImportedJournalLastMessageId = (
-    rawLastId: unknown,
-    importedPairs: Array<{ oldId?: number; newId: number }>,
-    msgIdMap: Map<number, number>,
-    maxNewId: number,
-    importedJournal: string,
-    importedHistory: string
-  ): number => {
-    if (typeof rawLastId === 'number' && rawLastId > 0) {
-      const exactMapped = msgIdMap.get(rawLastId);
-      if (exactMapped !== undefined) {
-        return exactMapped;
-      }
-      let bestOldId = -1;
-      let bestNewId = 0;
-      for (const pair of importedPairs) {
-        if (typeof pair.oldId === 'number' && pair.oldId <= rawLastId && pair.oldId > bestOldId) {
-          bestOldId = pair.oldId;
-          bestNewId = pair.newId;
-        }
-      }
-      if (bestNewId > 0) {
-        return bestNewId;
-      }
-      return importedJournal && importedJournal !== importedHistory ? maxNewId : 0;
-    }
-
-    if (importedJournal && importedJournal !== importedHistory) {
-      return maxNewId;
-    }
-    return 0;
-  };
 
   const handleInspectImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -3341,6 +3827,7 @@ export default function App() {
             personality:
               typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
             appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+            background: typeof rawPersona.background === 'string' ? rawPersona.background : '',
             isDefault: shouldBeDefault,
             createdAt: rawPersona.createdAt || Date.now(),
           })) as number;
@@ -3362,6 +3849,10 @@ export default function App() {
             appearance:
               typeof data.userPersona.appearance === 'string'
                 ? data.userPersona.appearance
+                : '',
+            background:
+              typeof data.userPersona.background === 'string'
+                ? data.userPersona.background
                 : '',
             isDefault: true,
             createdAt: Date.now(),
@@ -3610,6 +4101,7 @@ export default function App() {
       setFailedTurn(null);
       setSuggestions([]);
 
+      localStorage.setItem('dc_defaults_seeded', 'true');
       const refreshedChars = await db.characters.orderBy('createdAt').toArray();
       setCharacters(refreshedChars);
       const restoredActiveId =
@@ -3732,12 +4224,15 @@ export default function App() {
           !hasDefaultPersonaAlready &&
           existingPersonas.length === 0 &&
           personaIdMap.size === 0;
+        const importedPersonaBackground =
+          typeof rawPersona.background === 'string' ? rawPersona.background : '';
         const newPersonaId = (await db.personas.add({
           name: cleanName,
           gender: normalizedGender,
           personality:
             typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
           appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+          background: importedPersonaBackground,
           isDefault: shouldBeDefault,
           createdAt: rawPersona.createdAt || Date.now(),
         })) as number;
@@ -3748,6 +4243,7 @@ export default function App() {
           gender: normalizedGender,
           personality: typeof rawPersona.personality === 'string' ? rawPersona.personality : '',
           appearance: typeof rawPersona.appearance === 'string' ? rawPersona.appearance : '',
+          background: importedPersonaBackground,
           isDefault: shouldBeDefault,
           createdAt: rawPersona.createdAt || Date.now(),
         });
@@ -3881,6 +4377,7 @@ export default function App() {
       setFailedTurn(null);
       setSuggestions([]);
 
+      localStorage.setItem('dc_defaults_seeded', 'true');
       const refreshedChars = await db.characters.orderBy('createdAt').toArray();
       setCharacters(refreshedChars);
       if (firstNewCharId !== null) {
@@ -3930,20 +4427,20 @@ export default function App() {
   const currentEffectiveJournal = (activeChar?.journal || activeChar?.history || '').trim();
 
   return (
-    <div className="flex flex-col h-dvh bg-[#000000] text-[#f4efe6] font-sans overflow-hidden selection:bg-[#9d0812] selection:text-[#d5b35e]">
+    <div className="flex flex-col h-dvh bg-dc-bg text-dc-ink font-sans overflow-hidden selection:bg-dc-crimson selection:text-dc-gold">
 
       {/* Top Navigation Bar */}
-      <header className="flex items-center justify-between px-2.5 sm:px-4 py-2 sm:py-2.5 bg-[#171717] border-b border-[#63050b]/80 shrink-0 z-20 gap-1.5 sm:gap-2">
+      <header className="flex items-center justify-between px-2.5 sm:px-4 py-2 sm:py-2.5 bg-dc-surface border-b border-dc-burgundy/80 shrink-0 z-20 gap-1.5 sm:gap-2">
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => setIsDrawerOpen(true)}
             aria-label={`Characters (${characters.length})`}
             title="Characters"
-            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 text-[#f4efe6] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium shrink-0 transition-colors"
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 bg-dc-bg hover:bg-dc-burgundy/40 text-dc-ink rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 text-xs font-medium shrink-0 transition-colors"
           >
             <svg
-              className="w-3.5 h-3.5 text-[#d5b35e] sm:hidden"
+              className="w-3.5 h-3.5 text-dc-gold sm:hidden"
               fill="none"
               stroke="currentColor"
               strokeWidth={2}
@@ -3956,7 +4453,7 @@ export default function App() {
               />
             </svg>
             <span className="hidden sm:inline">Characters</span>
-            <span className="px-1.5 py-0.2 bg-[#63050b] text-[#d5b35e] rounded text-[10px] font-semibold">
+            <span className="px-1.5 py-px bg-dc-burgundy text-dc-gold rounded text-[10px] font-semibold">
               {characters.length}
             </span>
           </button>
@@ -3966,17 +4463,17 @@ export default function App() {
             onClick={() => activeChar && openEditCharacterModal(activeChar)}
             disabled={!activeChar}
             title={activeChar ? `Open ${activeChar.name}'s Character Sheet` : undefined}
-            className="min-w-0 flex items-center gap-1.5 px-1.5 py-1 -mx-1 rounded-lg hover:bg-[#63050b]/30 disabled:opacity-60 text-left transition-colors"
+            className="min-w-0 flex items-center gap-1.5 px-1.5 py-1 -mx-1 rounded-lg hover:bg-dc-burgundy/30 disabled:opacity-60 text-left transition-colors"
           >
-            <span className="text-[11px] font-bold uppercase tracking-widest text-[#d5b35e] shrink-0 hidden sm:inline">
+            <span className="text-[11px] font-bold uppercase tracking-widest text-dc-gold shrink-0 hidden sm:inline">
               Dark Chat
             </span>
-            <span className="text-[#9d0812] hidden sm:inline">•</span>
-            <h1 className="font-semibold text-sm text-white truncate min-w-0">
+            <span className="text-dc-crimson shrink-0 hidden sm:inline">•</span>
+            <h1 className="font-semibold text-sm text-white min-w-0 flex-1 truncate">
               {activeChar?.name || 'Loading...'}
             </h1>
             {activeChar && (
-              <span className="px-1.5 py-0.5 rounded bg-[#63050b]/60 border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
+              <span className="px-1.5 py-0.5 rounded bg-dc-burgundy/60 border border-dc-gold/30 text-[10px] font-medium text-dc-gold shrink-0">
                 {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
               </span>
             )}
@@ -3991,7 +4488,7 @@ export default function App() {
             disabled={!activeChar}
             aria-label="Open Story Journal"
             title="Open Story Journal"
-            className="relative flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-[#000000] hover:bg-[#63050b]/40 disabled:opacity-40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 text-xs font-medium transition-colors"
+            className="relative flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-dc-bg hover:bg-dc-burgundy/40 disabled:opacity-40 text-dc-gold rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 text-xs font-medium transition-colors"
           >
             <svg
               className="w-4 h-4 sm:hidden"
@@ -4008,9 +4505,9 @@ export default function App() {
             </svg>
             <span className="hidden sm:inline">Journal</span>
             {isUpdatingJournal ? (
-              <span className="w-2 h-2 rounded-full bg-[#d5b35e] animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-dc-gold animate-pulse" />
             ) : currentEffectiveJournal ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-[#9d0812] ring-1 ring-[#d5b35e]" />
+              <span className="w-1.5 h-1.5 rounded-full bg-dc-crimson ring-1 ring-dc-gold" />
             ) : null}
           </button>
 
@@ -4019,7 +4516,7 @@ export default function App() {
               type="button"
               onClick={() => setIsMenuOpen((prev) => !prev)}
               aria-label="Open menu"
-              className="relative p-1.5 sm:p-2 bg-[#000000] hover:bg-[#63050b]/40 text-[#d5b35e] rounded-lg border border-[#d5b35e]/35 hover:border-[#d5b35e]/70 transition-colors"
+              className="relative p-1.5 sm:p-2 bg-dc-bg hover:bg-dc-burgundy/40 text-dc-gold rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 transition-colors"
             >
               <svg
                 className="w-5 h-5"
@@ -4031,7 +4528,7 @@ export default function App() {
                 <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h16M4 18h16" />
               </svg>
               {!apiKey.trim() && (
-                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-[#9d0812] rounded-full ring-2 ring-[#171717]" />
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-dc-crimson rounded-full ring-2 ring-dc-surface" />
               )}
             </button>
 
@@ -4041,23 +4538,23 @@ export default function App() {
                   className="fixed inset-0 z-30"
                   onClick={() => setIsMenuOpen(false)}
                 />
-                <div className="absolute right-0 mt-2 w-56 bg-[#171717] border border-[#d5b35e]/35 rounded-xl shadow-2xl py-1.5 z-40 text-sm">
+                <div className="absolute right-0 mt-2 w-56 bg-dc-surface border border-dc-gold/35 rounded-xl shadow-2xl py-1.5 z-40 text-sm">
                   <button
                     type="button"
                     onClick={() => activeChar && openEditCharacterModal(activeChar)}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>Character Sheet</span>
-                    <span className="text-xs text-[#d5b35e]/80">Edit</span>
+                    <span className="text-xs text-dc-gold/80">Edit</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={openJournalModal}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>Story Journal</span>
-                    <span className="text-xs text-[#d5b35e]/80">
+                    <span className="text-xs text-dc-gold/80">
                       {currentEffectiveJournal ? 'Active' : 'Empty'}
                     </span>
                   </button>
@@ -4065,10 +4562,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={openPersonaManagerModal}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>My Personas</span>
-                    <span className="text-xs text-[#d5b35e]/80 truncate max-w-[85px]">
+                    <span className="text-xs text-dc-gold/80 truncate max-w-[85px]">
                       {personas.length > 0 ? activeChatPersona.name : 'Create'}
                     </span>
                   </button>
@@ -4080,7 +4577,7 @@ export default function App() {
                       setIsSettingsModalOpen(true);
                       setIsMenuOpen(false);
                     }}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink transition-colors"
                   >
                     Settings
                   </button>
@@ -4092,26 +4589,39 @@ export default function App() {
                       setIsApiModalOpen(true);
                       setIsMenuOpen(false);
                     }}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>Models</span>
                     {!apiKey.trim() && (
-                      <span className="text-[10px] px-1.5 py-0.5 bg-[#9d0812]/40 text-[#d5b35e] border border-[#9d0812] rounded">
+                      <span className="text-[10px] px-1.5 py-0.5 bg-dc-crimson/40 text-dc-gold border border-dc-crimson rounded">
                         Required
                       </span>
                     )}
                   </button>
 
-                  <div className="my-1 border-t border-[#63050b]/70" />
+                  <div className="my-1 border-t border-dc-burgundy/70" />
 
                   <button
                     type="button"
                     onClick={() => openExportImportModal('export')}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#63050b]/45 text-[#f4efe6] flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>Export / Import</span>
-                    <span className="text-xs text-[#d5b35e]/80">Backup</span>
+                    <span className="text-xs text-dc-gold/80">Backup</span>
                   </button>
+
+                  <div className="my-1 border-t border-dc-burgundy/70" />
+
+                  <a
+                    href="https://github.com/MariannaJan/browser-openrouter-ai-chat"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setIsMenuOpen(false)}
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
+                  >
+                    <span>GitHub</span>
+                    <span className="text-xs text-dc-gold/80">Open Source ↗</span>
+                  </a>
                 </div>
               </>
             )}
@@ -4121,12 +4631,12 @@ export default function App() {
 
       {/* Error Banner */}
       {error && (
-        <div className="px-4 py-2 bg-[#63050b] border-b border-[#9d0812] text-[#f4efe6] text-xs flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 py-2 bg-dc-burgundy border-b border-dc-crimson text-dc-ink text-xs flex items-center justify-between gap-2 shrink-0">
           <span>{error}</span>
           <button
             type="button"
             onClick={() => setError('')}
-            className="text-[#d5b35e] hover:text-white font-bold px-1.5"
+            className="text-dc-gold hover:text-white font-bold px-1.5"
           >
             ✕
           </button>
@@ -4134,373 +4644,574 @@ export default function App() {
       )}
 
       {/* Main Chat Transcript */}
-      <main className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-[#000000]">
-        {messages.map((msg, idx) => {
-          const isThought = msg.type === 'thought';
-          const isEvent = msg.type === 'event';
-          const isUser = msg.role === 'user';
-          const isLatestAssistantMessage =
-            idx === messages.length - 1 &&
-            msg.role === 'assistant' &&
-            msg.id !== undefined &&
-            !isLoading;
-          const isEditingThis =
-            isLatestAssistantMessage && editingMessageId === msg.id;
-          const isFailedUserBubble =
-            isUser &&
-            !isLoading &&
-            failedTurn?.kind === 'normal' &&
-            failedTurn.characterId === activeCharId &&
-            ((msg.id !== undefined && msg.id === failedTurn.userMessageId) ||
-              (msg.id === undefined && idx === failedTurn.messageIndex));
+      <div className="relative flex-1 min-h-0 flex flex-col bg-dc-bg">
+        <main
+          ref={transcriptScrollRef}
+          onScroll={handleTranscriptScroll}
+          className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-dc-bg"
+        >
+          {messages.map((msg, idx) => {
+            const isThought = msg.type === 'thought';
+            const isEvent = msg.type === 'event';
+            const isUser = msg.role === 'user';
+            const msgKey = msg.id !== undefined ? String(msg.id) : `idx-${idx}`;
+            const isCopied = copiedMessageKey === msgKey;
+            const isFirstHighlighted = idx === 0 && highlightFirstMessage;
+            const isLatestAssistantMessage =
+              idx === messages.length - 1 &&
+              msg.role === 'assistant' &&
+              msg.id !== undefined &&
+              !isLoading;
+            const isEditingThis =
+              isLatestAssistantMessage && editingMessageId === msg.id;
+            const isFailedUserBubble =
+              isUser &&
+              !isLoading &&
+              failedTurn?.kind === 'normal' &&
+              failedTurn.characterId === activeCharId &&
+              ((msg.id !== undefined && msg.id === failedTurn.userMessageId) ||
+                (msg.id === undefined && idx === failedTurn.messageIndex));
+            const msgModelIsFree = msg.model ? isFreeModelId(msg.model) : false;
 
-          if (isEvent) {
+            if (isEvent) {
+              return (
+                <div key={msg.id ?? msgKey} className="flex justify-center">
+                  <div
+                    className={`dc-bubble-event ${
+                      isFirstHighlighted
+                        ? 'dc-bubble-highlight'
+                        : 'ring-1 ring-dc-crimson/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2 pb-1.5 border-b border-dc-gold/25">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-2 py-0.5 rounded-md bg-dc-crimson/80 border border-dc-gold/55 text-[10px] font-bold uppercase tracking-widest text-dc-cream shrink-0">
+                          ⚡ EVENT
+                        </span>
+                        {activeChar && (
+                          <span className="text-[11px] font-medium text-dc-gold/80 truncate">
+                            {activeChar.name}
+                          </span>
+                        )}
+                      </div>
+                      {!isEditingThis && (
+                        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessageContent(msgKey, msg.content)}
+                            title="Copy event text"
+                            className="dc-bubble-action"
+                          >
+                            {isCopied ? '✓ Copied' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isLoading}
+                            onClick={() => handleForkFromMessage(idx)}
+                            title="Fork chat into a new branch from this message"
+                            className="dc-bubble-action"
+                          >
+                            ⑂ Fork
+                          </button>
+                          {isLatestAssistantMessage && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleRegenerateLatestAssistantMessage(msg)}
+                                aria-label="Regenerate story event"
+                                title="Regenerate story event"
+                                className="dc-bubble-action"
+                              >
+                                <span aria-hidden="true">↻</span>
+                                <span className="hidden sm:inline"> Regenerate</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startEditingLatestAssistantMessage(msg)}
+                                title="Edit latest story event"
+                                className="dc-bubble-action"
+                              >
+                                ✎ Edit
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {isEditingThis ? (
+                      <div className="space-y-2.5">
+                        <textarea
+                          rows={Math.min(
+                            14,
+                            Math.max(4, editingMessageDraft.split('\n').length + 1)
+                          )}
+                          value={editingMessageDraft}
+                          onChange={(e) => setEditingMessageDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelEditingLatestAssistantMessage();
+                            } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                              e.preventDefault();
+                              saveEditedLatestAssistantMessage(msg);
+                            }
+                          }}
+                          autoFocus
+                          className="dc-edit-textarea"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={isSavingMessageEdit}
+                            onClick={cancelEditingLatestAssistantMessage}
+                            className="px-3 py-1.5 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-40 text-dc-ink/80 border border-dc-burgundy rounded-lg text-xs font-medium transition-colors"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                            onClick={() => saveEditedLatestAssistantMessage(msg)}
+                            className="dc-btn-primary px-3.5 py-1.5 rounded-lg text-xs"
+                          >
+                            {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="dc-prose">
+                          <FormattedRoleplayText text={msg.content} />
+                        </div>
+                        {msg.model && (
+                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
+                            <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                              {msg.model}
+                            </span>
+                            <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                              {msgModelIsFree ? 'Free' : 'Paid'}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            if (isThought) {
+              return (
+                <div key={msg.id ?? msgKey} className="flex justify-start">
+                  <div
+                    className={`dc-bubble-thought ${
+                      isEditingThis ? 'w-full' : 'w-full sm:w-auto'
+                    } ${isFirstHighlighted ? 'dc-bubble-highlight' : ''}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold min-w-0">
+                        <span>✦ INNER THOUGHTS</span>
+                        {activeChar && (
+                          <span className="text-dc-gold/70 font-normal truncate">
+                            — {activeChar.name}
+                          </span>
+                        )}
+                      </div>
+                      {!isEditingThis && (
+                        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessageContent(msgKey, msg.content)}
+                            title="Copy inner thoughts"
+                            className="dc-bubble-action"
+                          >
+                            {isCopied ? '✓ Copied' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isLoading}
+                            onClick={() => handleForkFromMessage(idx)}
+                            title="Fork chat into a new branch from this message"
+                            className="dc-bubble-action"
+                          >
+                            ⑂ Fork
+                          </button>
+                          {isLatestAssistantMessage && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleRegenerateLatestAssistantMessage(msg)}
+                                aria-label="Regenerate inner thoughts"
+                                title="Regenerate inner thoughts"
+                                className="dc-bubble-action"
+                              >
+                                <span aria-hidden="true">↻</span>
+                                <span className="hidden sm:inline"> Regenerate</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startEditingLatestAssistantMessage(msg)}
+                                title="Edit latest inner thoughts"
+                                className="dc-bubble-action"
+                              >
+                                ✎ Edit
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {isEditingThis ? (
+                      <div className="space-y-2.5">
+                        <textarea
+                          rows={Math.min(
+                            14,
+                            Math.max(4, editingMessageDraft.split('\n').length + 1)
+                          )}
+                          value={editingMessageDraft}
+                          onChange={(e) => setEditingMessageDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelEditingLatestAssistantMessage();
+                            } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                              e.preventDefault();
+                              saveEditedLatestAssistantMessage(msg);
+                            }
+                          }}
+                          autoFocus
+                          className="dc-edit-textarea"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={isSavingMessageEdit}
+                            onClick={cancelEditingLatestAssistantMessage}
+                            className="px-3 py-1.5 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-40 text-dc-ink/80 border border-dc-burgundy rounded-lg text-xs font-medium transition-colors"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                            onClick={() => saveEditedLatestAssistantMessage(msg)}
+                            className="dc-btn-primary px-3.5 py-1.5 rounded-lg text-xs"
+                          >
+                            {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="dc-prose">
+                          <FormattedRoleplayText text={msg.content} isThought />
+                        </div>
+                        {msg.model && (
+                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
+                            <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                              {msg.model}
+                            </span>
+                            <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                              {msgModelIsFree ? 'Free' : 'Paid'}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
             return (
-              <div key={msg.id} className="flex justify-center">
+              <div
+                key={msg.id ?? msgKey}
+                className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+              >
                 <div
-                  className={`max-w-2xl w-full px-4 py-3 rounded-2xl bg-gradient-to-b from-[#63050b]/45 via-[#171717] to-[#171717] border border-[#d5b35e]/70 ring-1 ring-[#9d0812]/40 text-[#f4efe6] text-sm leading-relaxed shadow-lg ${
-                    isEditingThis ? '' : 'whitespace-pre-wrap'
-                  }`}
+                  className={`${isUser ? 'dc-bubble-user' : 'dc-bubble-assistant'} ${
+                    isEditingThis ? 'w-full' : ''
+                  } ${isFirstHighlighted ? 'dc-bubble-highlight' : ''}`}
                 >
-                  <div className="flex items-center justify-between gap-3 mb-2 pb-1.5 border-b border-[#d5b35e]/25">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <div
+                      className={`text-[10px] font-bold uppercase tracking-widest min-w-0 truncate ${
+                        isUser ? 'text-dc-cream/85' : 'text-dc-gold/85'
+                      }`}
+                    >
+                      {isUser ? activeChatPersona.name : activeChar?.name || 'Character'}
+                    </div>
+                    {!isEditingThis && (
+                      <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMessageContent(msgKey, msg.content)}
+                          title="Copy message"
+                          className={isUser ? 'dc-bubble-action-user' : 'dc-bubble-action'}
+                        >
+                          {isCopied ? '✓ Copied' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => handleForkFromMessage(idx)}
+                          title="Fork chat into a new branch from this message"
+                          className={isUser ? 'dc-bubble-action-user' : 'dc-bubble-action'}
+                        >
+                          ⑂ Fork
+                        </button>
+                        {isLatestAssistantMessage && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleRegenerateLatestAssistantMessage(msg)}
+                              aria-label="Regenerate response"
+                              title="Regenerate response"
+                              className="dc-bubble-action"
+                            >
+                              <span aria-hidden="true">↻</span>
+                              <span className="hidden sm:inline"> Regenerate</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => startEditingLatestAssistantMessage(msg)}
+                              title="Edit latest response"
+                              className="dc-bubble-action"
+                            >
+                              ✎ Edit
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {isEditingThis ? (
+                    <div className="space-y-2.5">
+                      <textarea
+                        rows={Math.min(
+                          14,
+                          Math.max(4, editingMessageDraft.split('\n').length + 1)
+                        )}
+                        value={editingMessageDraft}
+                        onChange={(e) => setEditingMessageDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelEditingLatestAssistantMessage();
+                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                            e.preventDefault();
+                            saveEditedLatestAssistantMessage(msg);
+                          }
+                        }}
+                        autoFocus
+                        className="dc-edit-textarea"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit}
+                          onClick={cancelEditingLatestAssistantMessage}
+                          className="px-3 py-1.5 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-40 text-dc-ink/80 border border-dc-burgundy rounded-lg text-xs font-medium transition-colors"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
+                          onClick={() => saveEditedLatestAssistantMessage(msg)}
+                          className="dc-btn-primary px-3.5 py-1.5 rounded-lg text-xs"
+                        >
+                          {isSavingMessageEdit ? 'Saving...' : 'Save'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="dc-prose">
+                        <FormattedRoleplayText text={msg.content} isUser={isUser} />
+                      </div>
+                      {!isUser && msg.model && (
+                        <div className="mt-2 pt-1.5 border-t border-dc-burgundy/40 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
+                          <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                            {msg.model}
+                          </span>
+                          <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                            {msgModelIsFree ? 'Free' : 'Paid'}
+                          </span>
+                        </div>
+                      )}
+                      {isFailedUserBubble && (
+                        <div className="mt-2.5 pt-2 border-t border-dc-gold/25 flex items-center justify-between gap-3">
+                          <span className="text-[11px] text-dc-cream/85">
+                            Response failed
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleResendFailedTurn}
+                            title="Retry AI response for this message"
+                            className="px-2.5 py-1 bg-dc-bg/65 hover:bg-dc-bg text-dc-gold hover:text-white border border-dc-gold/55 hover:border-dc-gold rounded-lg text-[11px] font-semibold transition-colors shrink-0"
+                          >
+                            ↻ Resend
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Immediate Loading / Streaming Response Bubble */}
+          {(isLoading || streamingReply) && (
+            <div className={`flex ${streamingType === 'event' ? 'justify-center' : 'justify-start'}`}>
+              {streamingType === 'event' ? (
+                <div className="dc-bubble-event ring-1 ring-dc-crimson/40">
+                  <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-dc-gold/25">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="px-2 py-0.5 rounded-md bg-[#9d0812]/80 border border-[#d5b35e]/55 text-[10px] font-bold uppercase tracking-widest text-[#f5e7be] shrink-0">
+                      <span className="px-2 py-0.5 rounded-md bg-dc-crimson/80 border border-dc-gold/55 text-[10px] font-bold uppercase tracking-widest text-dc-cream shrink-0">
                         ⚡ EVENT
                       </span>
                       {activeChar && (
-                        <span className="text-[11px] font-medium text-[#d5b35e]/80 truncate">
+                        <span className="text-[11px] font-medium text-dc-gold/80 truncate">
                           {activeChar.name}
                         </span>
                       )}
                     </div>
-                    {isLatestAssistantMessage && !isEditingThis && (
-                      <button
-                        type="button"
-                        onClick={() => startEditingLatestAssistantMessage(msg)}
-                        title="Edit latest story event"
-                        className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
-                      >
-                        ✎ Edit
-                      </button>
-                    )}
+                    <span className={activeHeaderModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                      {activeHeaderModelIsFree ? 'Free' : 'Paid'}
+                    </span>
                   </div>
-                  {isEditingThis ? (
-                    <div className="space-y-2.5">
-                      <textarea
-                        rows={Math.min(
-                          14,
-                          Math.max(4, editingMessageDraft.split('\n').length + 1)
-                        )}
-                        value={editingMessageDraft}
-                        onChange={(e) => setEditingMessageDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault();
-                            cancelEditingLatestAssistantMessage();
-                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                            e.preventDefault();
-                            saveEditedLatestAssistantMessage(msg);
-                          }
-                        }}
-                        autoFocus
-                        className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
-                      />
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={isSavingMessageEdit}
-                          onClick={cancelEditingLatestAssistantMessage}
-                          className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
-                          onClick={() => saveEditedLatestAssistantMessage(msg)}
-                          className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
-                        >
-                          {isSavingMessageEdit ? 'Saving...' : 'Save'}
-                        </button>
-                      </div>
+                  {streamingReply ? (
+                    <div className="dc-prose">
+                      <FormattedRoleplayText text={streamingReply} />
                     </div>
                   ) : (
-                    <FormattedRoleplayText text={msg.content} />
+                    <div className="flex items-center gap-2 py-0.5 text-xs text-dc-gold/85 italic">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="dc-typing-dot [animation-delay:-0.3s]" />
+                        <span className="dc-typing-dot [animation-delay:-0.15s]" />
+                        <span className="dc-typing-dot" />
+                      </span>
+                      <span>Introducing a story event...</span>
+                    </div>
                   )}
                 </div>
-              </div>
-            );
-          }
-
-          if (isThought) {
-            return (
-              <div key={msg.id} className="flex justify-start">
-                <div
-                  className={`max-w-2xl px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#d5b35e]/50 text-[#f4efe6] text-sm leading-relaxed shadow-lg ${
-                    isEditingThis ? 'w-full' : 'w-full sm:w-auto whitespace-pre-wrap'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3 mb-1.5">
-                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#d5b35e] min-w-0">
+              ) : streamingType === 'thought' ? (
+                <div className="dc-bubble-thought w-full sm:w-auto">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold">
                       <span>✦ INNER THOUGHTS</span>
                       {activeChar && (
-                        <span className="text-[#d5b35e]/70 font-normal truncate">
+                        <span className="text-dc-gold/70 font-normal">
                           — {activeChar.name}
                         </span>
                       )}
                     </div>
-                    {isLatestAssistantMessage && !isEditingThis && (
-                      <button
-                        type="button"
-                        onClick={() => startEditingLatestAssistantMessage(msg)}
-                        title="Edit latest inner thoughts"
-                        className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
-                      >
-                        ✎ Edit
-                      </button>
-                    )}
+                    <span className={activeHeaderModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                      {activeHeaderModelIsFree ? 'Free' : 'Paid'}
+                    </span>
                   </div>
-                  {isEditingThis ? (
-                    <div className="space-y-2.5">
-                      <textarea
-                        rows={Math.min(
-                          14,
-                          Math.max(4, editingMessageDraft.split('\n').length + 1)
-                        )}
-                        value={editingMessageDraft}
-                        onChange={(e) => setEditingMessageDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault();
-                            cancelEditingLatestAssistantMessage();
-                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                            e.preventDefault();
-                            saveEditedLatestAssistantMessage(msg);
-                          }
-                        }}
-                        autoFocus
-                        className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
-                      />
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={isSavingMessageEdit}
-                          onClick={cancelEditingLatestAssistantMessage}
-                          className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
-                          onClick={() => saveEditedLatestAssistantMessage(msg)}
-                          className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
-                        >
-                          {isSavingMessageEdit ? 'Saving...' : 'Save'}
-                        </button>
-                      </div>
+                  {streamingReply ? (
+                    <div className="dc-prose">
+                      <FormattedRoleplayText text={streamingReply} isThought />
                     </div>
                   ) : (
-                    <FormattedRoleplayText text={msg.content} isThought />
-                  )}
-                </div>
-              </div>
-            );
-          }
-
-          return (
-            <div
-              key={msg.id}
-              className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-2xl px-4 py-3 rounded-2xl leading-relaxed text-sm ${
-                  isEditingThis ? 'w-full' : 'whitespace-pre-wrap'
-                } ${
-                  isUser
-                    ? 'bg-gradient-to-br from-[#9d0812] to-[#63050b] text-white border border-[#d5b35e]/30 rounded-br-sm shadow-md'
-                    : 'bg-[#171717] border border-[#63050b]/75 text-[#f4efe6] rounded-bl-sm shadow-md'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-3 mb-1">
-                  <div
-                    className={`text-[10px] font-bold uppercase tracking-widest min-w-0 truncate ${
-                      isUser ? 'text-[#f5e7be]/85' : 'text-[#d5b35e]/85'
-                    }`}
-                  >
-                    {isUser ? activeChatPersona.name : activeChar?.name || 'Character'}
-                  </div>
-                  {isLatestAssistantMessage && !isEditingThis && (
-                    <button
-                      type="button"
-                      onClick={() => startEditingLatestAssistantMessage(msg)}
-                      title="Edit latest response"
-                      className="text-[11px] font-medium text-[#d5b35e]/75 hover:text-[#d5b35e] px-1.5 py-0.5 rounded hover:bg-[#63050b]/45 shrink-0 transition-colors"
-                    >
-                      ✎ Edit
-                    </button>
-                  )}
-                </div>
-                {isEditingThis ? (
-                  <div className="space-y-2.5">
-                    <textarea
-                      rows={Math.min(
-                        14,
-                        Math.max(4, editingMessageDraft.split('\n').length + 1)
-                      )}
-                      value={editingMessageDraft}
-                      onChange={(e) => setEditingMessageDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          cancelEditingLatestAssistantMessage();
-                        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                          e.preventDefault();
-                          saveEditedLatestAssistantMessage(msg);
-                        }
-                      }}
-                      autoFocus
-                      className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none resize-y"
-                    />
-                    <div className="flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={isSavingMessageEdit}
-                        onClick={cancelEditingLatestAssistantMessage}
-                        className="px-3 py-1.5 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isSavingMessageEdit || !editingMessageDraft.trim()}
-                        onClick={() => saveEditedLatestAssistantMessage(msg)}
-                        className="px-3.5 py-1.5 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
-                      >
-                        {isSavingMessageEdit ? 'Saving...' : 'Save'}
-                      </button>
+                    <div className="flex items-center gap-2 py-0.5 text-xs text-dc-gold/80 italic">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="dc-typing-dot [animation-delay:-0.3s]" />
+                        <span className="dc-typing-dot [animation-delay:-0.15s]" />
+                        <span className="dc-typing-dot" />
+                      </span>
+                      <span>Peeking into {activeChar?.name || 'character'}&apos;s thoughts...</span>
                     </div>
+                  )}
+                </div>
+              ) : (
+                <div className="dc-bubble-assistant">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-dc-gold/85">
+                      {activeChar?.name || 'Character'}
+                    </div>
+                    <span className={activeHeaderModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
+                      {activeHeaderModelIsFree ? 'Free' : 'Paid'}
+                    </span>
                   </div>
-                ) : (
-                  <>
-                    <FormattedRoleplayText text={msg.content} isUser={isUser} />
-                    {isFailedUserBubble && (
-                      <div className="mt-2 pt-2 border-t border-[#d5b35e]/25 flex items-center justify-between gap-3">
-                        <span className="text-[11px] text-[#f5e7be]/85">
-                          Response failed
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleResendFailedTurn}
-                          title="Retry AI response for this message"
-                          className="px-2.5 py-1 bg-[#000000]/65 hover:bg-[#000000] text-[#d5b35e] hover:text-white border border-[#d5b35e]/55 hover:border-[#d5b35e] rounded-lg text-[11px] font-semibold transition-colors shrink-0"
-                        >
-                          ↻ Resend
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
+                  {streamingReply ? (
+                    <div className="dc-prose">
+                      <FormattedRoleplayText text={streamingReply} />
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 py-0.5 text-xs text-dc-gold/80 italic">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="dc-typing-dot [animation-delay:-0.3s]" />
+                        <span className="dc-typing-dot [animation-delay:-0.15s]" />
+                        <span className="dc-typing-dot" />
+                      </span>
+                      <span>{activeChar?.name || 'Character'} is responding...</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          );
-        })}
+          )}
 
-        {/* Immediate Loading / Streaming Response Bubble */}
-        {(isLoading || streamingReply) && (
-          <div className={`flex ${streamingType === 'event' ? 'justify-center' : 'justify-start'}`}>
-            {streamingType === 'event' ? (
-              <div className="max-w-2xl w-full px-4 py-3 rounded-2xl bg-gradient-to-b from-[#63050b]/45 via-[#171717] to-[#171717] border border-[#d5b35e]/70 ring-1 ring-[#9d0812]/40 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-lg">
-                <div className="flex items-center gap-2 mb-2 pb-1.5 border-b border-[#d5b35e]/25">
-                  <span className="px-2 py-0.5 rounded-md bg-[#9d0812]/80 border border-[#d5b35e]/55 text-[10px] font-bold uppercase tracking-widest text-[#f5e7be] shrink-0">
-                    ⚡ EVENT
-                  </span>
-                  {activeChar && (
-                    <span className="text-[11px] font-medium text-[#d5b35e]/80 truncate">
-                      {activeChar.name}
-                    </span>
-                  )}
-                </div>
-                {streamingReply ? (
-                  <FormattedRoleplayText text={streamingReply} />
-                ) : (
-                  <div className="flex items-center gap-2 py-0.5 text-xs text-[#d5b35e]/85 italic">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.3s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.15s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce" />
-                    </span>
-                    <span>Introducing a story event...</span>
-                  </div>
-                )}
-              </div>
-            ) : streamingType === 'thought' ? (
-              <div className="max-w-2xl w-full sm:w-auto px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#d5b35e]/50 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-lg">
-                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#d5b35e] mb-1.5">
-                  <span>✦ INNER THOUGHTS</span>
-                  {activeChar && (
-                    <span className="text-[#d5b35e]/70 font-normal">
-                      — {activeChar.name}
-                    </span>
-                  )}
-                </div>
-                {streamingReply ? (
-                  <FormattedRoleplayText text={streamingReply} isThought />
-                ) : (
-                  <div className="flex items-center gap-2 py-0.5 text-xs text-[#d5b35e]/80 italic">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.3s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.15s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce" />
-                    </span>
-                    <span>Peeking into {activeChar?.name || 'character'}&apos;s thoughts...</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="max-w-2xl px-4 py-3 rounded-2xl rounded-bl-sm bg-[#171717] border border-[#63050b]/75 text-[#f4efe6] text-sm leading-relaxed whitespace-pre-wrap shadow-md">
-                <div className="text-[10px] font-bold uppercase tracking-widest text-[#d5b35e]/85 mb-1">
-                  {activeChar?.name || 'Character'}
-                </div>
-                {streamingReply ? (
-                  <FormattedRoleplayText text={streamingReply} />
-                ) : (
-                  <div className="flex items-center gap-2 py-0.5 text-xs text-[#d5b35e]/80 italic">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.3s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce [animation-delay:-0.15s]" />
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#d5b35e] animate-bounce" />
-                    </span>
-                    <span>{activeChar?.name || 'Character'} is responding...</span>
-                  </div>
-                )}
-              </div>
-            )}
+          <div ref={bottomRef} />
+        </main>
+
+        {/* Floating Jump to First / Last Message Controls */}
+        {messages.length > 4 && (
+          <div className="pointer-events-none absolute right-2.5 sm:right-5 bottom-3 flex flex-col gap-1.5 z-10">
+            <button
+              type="button"
+              onClick={handleJumpToFirstMessage}
+              aria-label="Jump to first message"
+              title="Jump to first message"
+              className="pointer-events-auto dc-jump-btn"
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              onClick={handleJumpToLastMessage}
+              aria-label="Jump to latest message"
+              title="Jump to latest message"
+              aria-hidden={isNearTranscriptBottom}
+              tabIndex={isNearTranscriptBottom ? -1 : 0}
+              className={`dc-jump-btn ${
+                isNearTranscriptBottom
+                  ? 'opacity-0 pointer-events-none scale-90'
+                  : 'opacity-100 pointer-events-auto scale-100'
+              }`}
+            >
+              ↓
+            </button>
           </div>
         )}
-
-        <div ref={bottomRef} />
-      </main>
+      </div>
 
       {/* Suggested Replies Bar (Above Input Box) */}
-      {suggestionsEnabled && (isGeneratingSuggestions || suggestions.length > 0) && !isLoading && (
-        <div className="px-3 sm:px-4 py-2 bg-[#171717] border-t border-[#63050b]/70 shrink-0">
+      {suggestionsEnabled &&
+        !input.trim() &&
+        (isGeneratingSuggestions || suggestions.length > 0) &&
+        !isLoading && (
+        <div className="px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-burgundy/70 shrink-0">
           {isGeneratingSuggestions ? (
-            <div className="flex items-center gap-2 text-xs text-[#d5b35e]/85 py-1">
-              <span className="inline-block w-2 h-2 rounded-full bg-[#d5b35e] animate-pulse" />
+            <div className="flex items-center gap-2 text-xs text-dc-gold/85 py-1">
+              <span className="inline-block w-2 h-2 rounded-full bg-dc-gold animate-pulse" />
               <span>Crafting suggested replies for {activeChatPersona.name}...</span>
             </div>
           ) : (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#d5b35e]/85">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-dc-gold/85">
                   Suggested Replies ({suggestions.length})
                 </span>
                 <button
                   type="button"
                   onClick={() => setAreSuggestionsCollapsed((prev) => !prev)}
                   aria-expanded={!areSuggestionsCollapsed}
-                  className="px-2.5 py-0.5 rounded-full bg-[#000000] hover:bg-[#63050b]/45 border border-[#d5b35e]/40 hover:border-[#d5b35e] text-[11px] font-medium text-[#d5b35e] transition-colors"
+                  className="px-2.5 py-0.5 rounded-full bg-dc-bg hover:bg-dc-burgundy/45 border border-dc-gold/40 hover:border-dc-gold text-[11px] font-medium text-dc-gold transition-colors"
                 >
                   {areSuggestionsCollapsed ? 'Show' : 'Hide'}
                 </button>
@@ -4512,7 +5223,7 @@ export default function App() {
                       key={idx}
                       type="button"
                       onClick={() => sendMessage(suggestion)}
-                      className="w-full md:w-auto md:flex-1 min-w-0 text-left px-3 py-2.5 rounded-xl bg-[#000000] hover:bg-[#63050b]/35 border border-[#d5b35e]/30 hover:border-[#d5b35e] text-xs text-[#f4efe6] leading-relaxed whitespace-pre-wrap break-words transition-colors"
+                      className="w-full md:w-auto md:flex-1 min-w-0 text-left px-3.5 py-2.5 rounded-xl bg-dc-bg hover:bg-dc-burgundy/35 border border-dc-gold/30 hover:border-dc-gold font-serif text-[15px] sm:text-[14.5px] text-dc-ink leading-[1.62] break-words transition-colors"
                     >
                       <FormattedRoleplayText text={suggestion} isUser />
                     </button>
@@ -4524,27 +5235,62 @@ export default function App() {
         </div>
       )}
 
+      {/* Non-Keyed Chat Readiness Strip */}
+      {!apiKey.trim() &&
+        !(isPersonaModalOpen && isPersonaOnboardingRequired) &&
+        !isApiOnboardingOpen && (
+          <div className="px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-gold/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 text-xs text-dc-cream/90 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-dc-crimson ring-1 ring-dc-gold shrink-0" />
+              <span>OpenRouter API key needed to send messages</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setModelManagerError('');
+                  setIsModelsKeyGuideExpanded(true);
+                  setIsApiModalOpen(true);
+                }}
+                className="px-2.5 py-1 bg-dc-bg hover:bg-dc-burgundy/45 text-dc-gold border border-dc-gold/45 rounded-lg text-[11px] font-semibold transition-colors"
+              >
+                Get Free Key
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setModelManagerError('');
+                  setIsApiModalOpen(true);
+                }}
+                className="dc-btn-primary px-2.5 py-1 rounded-lg text-[11px]"
+              >
+                Enter Key
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Bottom Input Area */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
           sendMessage();
         }}
-        className="bg-[#171717] border-t border-[#63050b]/80 shrink-0 pb-[env(safe-area-inset-bottom)]"
+        className="bg-dc-surface border-t border-dc-burgundy/80 shrink-0 pb-[env(safe-area-inset-bottom)]"
       >
         <div className="p-2.5 sm:p-3">
           {!isLoading &&
             failedTurn?.kind === 'thought' &&
             failedTurn.characterId === activeCharId && (
-              <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
-                <span className="text-[#f5e7be]/90 truncate min-w-0">
+              <div className="mb-2 px-2.5 py-2 bg-dc-bg border border-dc-gold/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+                <span className="text-dc-cream/90 truncate min-w-0">
                   ✦ Inner thoughts request failed
                   {failedTurn.thoughtFocus ? ` (${failedTurn.thoughtFocus})` : ''}
                 </span>
                 <button
                   type="button"
                   onClick={handleResendFailedTurn}
-                  className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+                  className="px-2.5 py-1 bg-dc-burgundy hover:bg-dc-crimson text-dc-gold hover:text-white border border-dc-gold/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
                 >
                   ✦ Resend /i
                 </button>
@@ -4554,15 +5300,15 @@ export default function App() {
           {!isLoading &&
             failedTurn?.kind === 'event' &&
             failedTurn.characterId === activeCharId && (
-              <div className="mb-2 px-2.5 py-2 bg-[#000000] border border-[#d5b35e]/45 rounded-xl flex items-center justify-between gap-2 text-xs">
-                <span className="text-[#f5e7be]/90 truncate min-w-0">
+              <div className="mb-2 px-2.5 py-2 bg-dc-bg border border-dc-gold/45 rounded-xl flex items-center justify-between gap-2 text-xs">
+                <span className="text-dc-cream/90 truncate min-w-0">
                   ⚡ Story event request failed
                   {failedTurn.eventFocus ? ` (${failedTurn.eventFocus})` : ''}
                 </span>
                 <button
                   type="button"
                   onClick={handleResendFailedTurn}
-                  className="px-2.5 py-1 bg-[#63050b] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#d5b35e]/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
+                  className="px-2.5 py-1 bg-dc-burgundy hover:bg-dc-crimson text-dc-gold hover:text-white border border-dc-gold/50 rounded-lg text-[11px] font-semibold shrink-0 transition-colors"
                 >
                   ⚡ Resend /e
                 </button>
@@ -4570,7 +5316,7 @@ export default function App() {
             )}
 
           {isInnerThoughtCommand && (
-            <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
+            <div className="text-[11px] text-dc-gold mb-1.5 px-1 flex items-center justify-between">
               <span>
                 ✦ Inner Thoughts mode — peeking into {activeChar?.name || 'character'}&apos;s mind
               </span>
@@ -4578,7 +5324,7 @@ export default function App() {
           )}
 
           {isEventCommand && (
-            <div className="text-[11px] text-[#d5b35e] mb-1.5 px-1 flex items-center justify-between">
+            <div className="text-[11px] text-dc-gold mb-1.5 px-1 flex items-center justify-between">
               <span>
                 ⚡ Story Event mode — introducing a concrete plot event into the scene
               </span>
@@ -4592,7 +5338,7 @@ export default function App() {
                 onClick={handleQuickInnerThoughts}
                 disabled={isLoading || !activeChar}
                 title={`Peek into ${activeChar?.name || 'character'}'s inner thoughts (/i)`}
-                className="px-2.5 py-1 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-lg text-xs font-semibold shrink-0 transition-colors"
+                className="px-2.5 py-1 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-40 text-dc-gold border border-dc-gold/40 hover:border-dc-gold rounded-lg text-xs font-semibold shrink-0 transition-colors"
               >
                 ✦ /i
               </button>
@@ -4602,7 +5348,7 @@ export default function App() {
                 onClick={handleQuickEvent}
                 disabled={isLoading || !activeChar}
                 title="Introduce a story event matching the current scene (/e)"
-                className="px-2.5 py-1 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/40 hover:border-[#d5b35e] rounded-lg text-xs font-semibold shrink-0 transition-colors"
+                className="px-2.5 py-1 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-40 text-dc-gold border border-dc-gold/40 hover:border-dc-gold rounded-lg text-xs font-semibold shrink-0 transition-colors"
               >
                 ⚡ /e
               </button>
@@ -4611,10 +5357,10 @@ export default function App() {
             <button
               type="submit"
               disabled={isLoading || !input.trim()}
-              className={`px-4 py-1 disabled:opacity-40 text-white font-semibold rounded-lg text-xs shrink-0 transition-colors border ${
+              className={`px-4 py-1 disabled:opacity-40 font-semibold rounded-lg text-xs shrink-0 transition-colors border ${
                 isInnerThoughtCommand || isEventCommand
-                  ? 'bg-[#63050b] hover:bg-[#9d0812] border-[#d5b35e]/60 text-[#d5b35e]'
-                  : 'bg-[#9d0812] hover:bg-[#63050b] border-[#d5b35e]/35'
+                  ? 'bg-dc-burgundy hover:bg-dc-crimson border-dc-gold/60 text-dc-gold'
+                  : 'bg-dc-crimson hover:bg-dc-burgundy border-dc-gold/35 text-white'
               }`}
             >
               {isLoading
@@ -4628,19 +5374,12 @@ export default function App() {
           </div>
 
           <textarea
+            ref={chatTextareaRef}
             rows={2}
             value={input}
             data-gramm="false"
             data-enable-grammarly="false"
-            onChange={(e) => {
-              const val = e.target.value;
-              setInput(val);
-              if (val.trim().length > 0 && (suggestions.length > 0 || isGeneratingSuggestions)) {
-                suggestionAbortRef.current?.abort();
-                setSuggestions([]);
-                setIsGeneratingSuggestions(false);
-              }
-            }}
+            onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -4648,10 +5387,10 @@ export default function App() {
               }
             }}
             placeholder={`Reply as ${activeChatPersona.name}... (/i thoughts, /e event)`}
-            className={`w-full px-3 py-2 bg-[#000000] border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
+            className={`w-full px-3 py-2 bg-dc-bg border rounded-xl text-base sm:text-sm focus:outline-none resize-none transition-colors ${
               isInnerThoughtCommand || isEventCommand
-                ? 'border-[#d5b35e] text-[#f5e7be]'
-                : 'border-[#63050b] focus:border-[#d5b35e] text-[#f4efe6]'
+                ? 'border-dc-gold text-dc-cream'
+                : 'border-dc-burgundy focus:border-dc-gold text-dc-ink'
             }`}
           />
         </div>
@@ -4661,93 +5400,165 @@ export default function App() {
       {isDrawerOpen && (
         <div className="fixed inset-0 z-50 flex">
           <div
-            className="fixed inset-0 bg-[#000000]/80 backdrop-blur-xs"
+            className="dc-backdrop"
             onClick={() => setIsDrawerOpen(false)}
           />
-          <aside className="relative w-72 max-w-[82vw] bg-[#171717] border-r border-[#d5b35e]/35 h-full flex flex-col z-10 shadow-2xl">
-            <div className="p-4 border-b border-[#63050b]/80 flex items-center justify-between">
-              <h2 className="font-semibold text-sm text-[#d5b35e] uppercase tracking-wider">
+          <aside className="relative w-80 max-w-[85vw] bg-dc-surface border-r border-dc-gold/35 h-full flex flex-col z-10 shadow-2xl">
+            <div className="p-4 border-b border-dc-burgundy/80 flex items-center justify-between">
+              <h2 className="font-semibold text-sm text-dc-gold uppercase tracking-wider">
                 Characters
               </h2>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={openNewCharacterModal}
-                  className="px-2.5 py-1 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 text-xs font-medium rounded-lg transition-colors"
+                  className="dc-btn-primary px-2.5 py-1 text-xs font-medium rounded-lg"
                 >
                   + New
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsDrawerOpen(false)}
-                  className="p-1 text-[#d5b35e]/75 hover:text-white"
+                  className="p-1 text-dc-gold/75 hover:text-white"
                 >
                   ✕
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
-              {characters.map((char) => {
-                const isSelected = char.id === activeCharId;
-                const charStyleLabel =
-                  MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(char.chatStyle)].label;
-                const charPersonaName =
-                  (char.personaId !== undefined
-                    ? personas.find((p) => p.id === char.personaId)?.name
-                    : undefined) || defaultPersona?.name;
-                return (
-                  <div
-                    key={char.id}
-                    className={`group flex items-center justify-between p-3 rounded-xl border transition-colors ${
-                      isSelected
-                        ? 'bg-[#63050b]/45 border-[#d5b35e]/70 text-white'
-                        : 'bg-[#000000]/75 border-[#63050b]/50 hover:border-[#d5b35e]/40 text-[#f4efe6]'
-                    }`}
+            {/* Search Input */}
+            <div className="px-2.5 pt-2.5 pb-1.5 border-b border-dc-burgundy/50">
+              <div className="relative flex items-center">
+                <input
+                  type="text"
+                  value={charSearchQuery}
+                  onChange={(e) => setCharSearchQuery(e.target.value)}
+                  placeholder="Search characters..."
+                  aria-label="Search characters"
+                  className="w-full pl-3 pr-8 py-2 bg-dc-bg border border-dc-burgundy focus:border-dc-gold rounded-xl text-xs text-white placeholder-dc-ink/45 focus:outline-none"
+                />
+                {charSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setCharSearchQuery('')}
+                    aria-label="Clear search"
+                    title="Clear search"
+                    className="absolute right-2 p-1 text-dc-gold/75 hover:text-white text-xs"
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (char.id !== undefined) setActiveCharId(char.id);
-                        setIsDrawerOpen(false);
-                      }}
-                      className="flex-1 text-left min-w-0 pr-2"
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-medium text-sm truncate text-white">{char.name}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-[#171717] border border-[#d5b35e]/30 text-[10px] font-medium text-[#d5b35e] shrink-0">
-                          {charStyleLabel}
-                        </span>
-                      </div>
-                      <div className="text-xs text-[#d5b35e]/75 truncate mt-0.5">
-                        {char.gender}
-                        {charPersonaName ? ` • w/ ${charPersonaName}` : ''} • {char.personality}
-                      </div>
-                    </button>
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+              {filteredCharacters.length === 0 ? (
+                <div className="px-3 py-6 text-center space-y-2">
+                  <p className="text-xs text-dc-ink/70">
+                    No characters match &quot;{charSearchQuery.trim()}&quot;.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCharSearchQuery('')}
+                    className="dc-btn-secondary px-3 py-1.5 rounded-lg text-xs"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              ) : (
+                filteredCharacters.map((char) => {
+                  const isSelected = char.id === activeCharId;
+                  const charStyleLabel =
+                    MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(char.chatStyle)].label;
+                  const charPersonaName =
+                    (char.personaId !== undefined
+                      ? personas.find((p) => p.id === char.personaId)?.name
+                      : undefined) || defaultPersona?.name;
+                  const msgCount =
+                    char.id !== undefined
+                      ? (charMessageCounts[char.id] ??
+                        (char.id === activeCharId ? messages.length : 0))
+                      : 0;
+                  const hasEditedJournal =
+                    Boolean(
+                      char.journal &&
+                        char.journal.trim() !== (char.history || '').trim()
+                    ) || (char.journalLastMessageId ?? 0) > 0;
+                  const isActiveStory = msgCount > 1 || hasEditedJournal;
+                  const turnCount = Math.max(1, msgCount - 1);
+                  const statusLabel = isActiveStory
+                    ? msgCount > 1
+                      ? `Active Story · ${turnCount} ${turnCount === 1 ? 'turn' : 'turns'}`
+                      : 'Active Story · Journal'
+                    : 'Fresh Setup';
+
+                  return (
+                    <div
+                      key={char.id}
+                      className={`group flex items-center justify-between p-3 rounded-xl border transition-colors ${
+                        isSelected
+                          ? 'bg-dc-burgundy/45 border-dc-gold/70 text-white'
+                          : 'bg-dc-bg/75 border-dc-burgundy/50 hover:border-dc-gold/40 text-dc-ink'
+                      }`}
+                    >
                       <button
                         type="button"
-                        onClick={() => openEditCharacterModal(char)}
-                        title="Edit character sheet"
-                        className="p-1.5 text-[#d5b35e]/80 hover:text-white rounded-lg hover:bg-[#63050b]/60 text-xs"
+                        onClick={() => {
+                          if (char.id !== undefined) setActiveCharId(char.id);
+                          setIsDrawerOpen(false);
+                        }}
+                        className="flex-1 text-left min-w-0 pr-2"
                       >
-                        ✎
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-medium text-sm truncate text-white">{char.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-dc-surface border border-dc-gold/30 text-[10px] font-medium text-dc-gold shrink-0">
+                            {charStyleLabel}
+                          </span>
+                        </div>
+                        <div className="text-xs text-dc-gold/75 truncate mt-0.5">
+                          {char.gender}
+                          {charPersonaName ? ` • w/ ${charPersonaName}` : ''} • {char.personality}
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-1.5">
+                          <span className={isActiveStory ? 'dc-status-active' : 'dc-status-fresh'}>
+                            {statusLabel}
+                          </span>
+                        </div>
                       </button>
-                      {characters.length > 1 && char.id !== undefined && (
+
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleDeleteCharacter(char.id!)}
-                          title="Delete character"
-                          className="p-1.5 text-[#f4efe6]/50 hover:text-[#d5b35e] rounded-lg hover:bg-[#63050b]/60 text-xs"
+                          onClick={() => duplicateCharacterFreshSetup(char)}
+                          title="Duplicate character (fresh setup)"
+                          aria-label={`Duplicate ${char.name}`}
+                          className="p-1.5 text-dc-gold/80 hover:text-white rounded-lg hover:bg-dc-burgundy/60 text-xs"
                         >
-                          ✕
+                          ⧉
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => openEditCharacterModal(char)}
+                          title="Edit character sheet"
+                          className="p-1.5 text-dc-gold/80 hover:text-white rounded-lg hover:bg-dc-burgundy/60 text-xs"
+                        >
+                          ✎
+                        </button>
+                        {characters.length > 1 && char.id !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCharacter(char.id!)}
+                            title="Delete character"
+                            className="p-1.5 text-dc-ink/50 hover:text-dc-gold rounded-lg hover:bg-dc-burgundy/60 text-xs"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </aside>
         </div>
@@ -4755,38 +5566,42 @@ export default function App() {
 
       {/* Full-Screen Story Journal Modal */}
       {isJournalModalOpen && activeChar && (
-        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
-          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
             <div className="min-w-0">
-              <h2 className="font-semibold text-base text-[#d5b35e] truncate">
+              <h2 className="font-semibold text-base text-dc-gold truncate">
                 Story Journal — {activeChar.name}
               </h2>
-              <p className="text-[11px] text-[#f4efe6]/70 truncate">
-                Summary model: <span className="text-[#d5b35e]">{summaryModel}</span> • Window:{' '}
-                {activeWindowCount} of {messages.length} msgs
+              <p className="text-[11px] text-dc-ink/70 truncate">
+                Summary model: <span className="text-dc-gold">{summaryModel}</span> • Window:{' '}
+                {activeWindowCount} of {messages.length} msgs • Journal:{' '}
+                <FieldCharCounter
+                  length={currentEffectiveJournal.length}
+                  max={FIELD_LIMITS.storyJournal}
+                />
               </p>
             </div>
             <button
               type="button"
               onClick={() => setIsJournalModalOpen(false)}
-              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg shrink-0"
+              className="dc-modal-close-btn"
             >
               Close
             </button>
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
-            <div className="p-3.5 bg-[#171717] border border-[#63050b]/75 rounded-xl text-xs text-[#f4efe6]/80 leading-relaxed space-y-1.5">
+            <div className="dc-card p-3.5 rounded-xl text-xs text-dc-ink/80 leading-relaxed space-y-1.5">
               <p>
                 This narrative chronicle starts with{' '}
-                <span className="text-[#d5b35e] font-medium">{activeChar.name}&apos;s History</span>{' '}
+                <span className="text-dc-gold font-medium">{activeChar.name}&apos;s History</span>{' '}
                 and captures key facts, promises, locations, and turning points as your story
                 unfolds. It is injected into every prompt so older messages do not need to be resent
                 in full.
               </p>
-              <p className="text-[11px] text-[#f4efe6]/60">
+              <p className="text-[11px] text-dc-ink/60">
                 Using summary model:{' '}
-                <span className="font-mono text-[#d5b35e]">
+                <span className="font-mono text-dc-gold">
                   {getModelDisplayName(summaryModel, customModels)}
                 </span>{' '}
                 (changeable in Models or Settings).
@@ -4801,7 +5616,7 @@ export default function App() {
                 onClick={() =>
                   generateOrUpdateJournal(activeChar, messages, { forceFull: false })
                 }
-                className="px-3.5 py-2 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-40 text-white border border-[#d5b35e]/35 font-medium rounded-xl text-xs transition-colors"
+                className="dc-btn-primary px-3.5 py-2 font-medium text-xs"
               >
                 {isUpdatingJournal ? 'Updating...' : 'Update from New Events'}
               </button>
@@ -4818,7 +5633,7 @@ export default function App() {
                     onConfirm: () => generateOrUpdateJournal(activeChar, messages, { forceFull: true }),
                   });
                 }}
-                className="px-3.5 py-2 bg-[#171717] hover:bg-[#63050b]/40 disabled:opacity-40 text-[#d5b35e] border border-[#d5b35e]/35 rounded-xl text-xs font-medium transition-colors"
+                className="px-3.5 py-2 bg-dc-surface hover:bg-dc-burgundy/40 disabled:opacity-40 text-dc-gold border border-dc-gold/35 rounded-xl text-xs font-medium transition-colors"
               >
                 Rebuild Full Chronicle
               </button>
@@ -4834,14 +5649,14 @@ export default function App() {
                     setIsEditingJournal(true);
                   }
                 }}
-                className="px-3.5 py-2 bg-[#171717] hover:bg-[#63050b]/40 text-[#f4efe6] border border-[#63050b] rounded-xl text-xs font-medium transition-colors ml-auto"
+                className="dc-btn-ghost px-3.5 py-2 text-xs ml-auto"
               >
                 {isEditingJournal ? 'Cancel Edit' : 'Edit Manually'}
               </button>
             </div>
 
             {journalStatus && (
-              <div className="px-3 py-2 bg-[#171717] border border-[#d5b35e]/40 rounded-xl text-xs text-[#d5b35e]">
+              <div className="px-3 py-2 bg-dc-surface border border-dc-gold/40 rounded-xl text-xs text-dc-gold">
                 {journalStatus}
               </div>
             )}
@@ -4849,27 +5664,48 @@ export default function App() {
             {/* Narrative Display or Editor */}
             {isEditingJournal ? (
               <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-dc-gold">
+                    Story Journal Chronicle
+                  </label>
+                  <FieldCharCounter
+                    length={journalDraft.length}
+                    max={FIELD_LIMITS.storyJournal}
+                  />
+                </div>
                 <textarea
                   rows={14}
+                  maxLength={FIELD_LIMITS.storyJournal}
                   value={journalDraft}
-                  onChange={(e) => setJournalDraft(e.target.value)}
+                  onChange={(e) =>
+                    setJournalDraft(e.target.value.slice(0, FIELD_LIMITS.storyJournal))
+                  }
                   placeholder="Write or refine the narrative paragraphs of your story so far..."
-                  className="w-full px-3.5 py-3 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-2xl text-base sm:text-sm text-[#f4efe6] leading-relaxed focus:outline-none"
+                  className="w-full px-3.5 py-3 bg-dc-surface border border-dc-burgundy focus:border-dc-gold rounded-2xl text-base sm:text-sm text-dc-ink leading-relaxed focus:outline-none"
                 />
                 <div className="flex gap-2 pb-6">
                   <button
                     type="button"
                     onClick={handleSaveManualJournal}
-                    className="flex-1 py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm"
+                    className="dc-btn-primary flex-1 py-3 text-sm"
                   >
                     Save Journal
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="p-5 bg-[#171717] border border-[#63050b]/75 rounded-2xl min-h-[240px]">
+              <div className="dc-card p-5 min-h-[240px]">
+                <div className="flex items-center justify-between gap-2 mb-3 pb-2 border-b border-dc-burgundy/45">
+                  <span className="text-xs font-medium text-dc-gold/85">
+                    Story Journal Chronicle
+                  </span>
+                  <FieldCharCounter
+                    length={currentEffectiveJournal.length}
+                    max={FIELD_LIMITS.storyJournal}
+                  />
+                </div>
                 {currentEffectiveJournal ? (
-                  <div className="space-y-4 text-sm text-[#f4efe6] leading-relaxed">
+                  <div className="space-y-4 text-sm text-dc-ink leading-relaxed">
                     {currentEffectiveJournal
                       .split(/\n\s*\n/)
                       .map((para) => para.trim())
@@ -4882,9 +5718,9 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="h-48 flex flex-col items-center justify-center text-center px-4">
-                    <p className="text-sm text-[#d5b35e] font-medium">No journal recorded yet</p>
-                    <p className="text-xs text-[#f4efe6]/65 mt-1 max-w-sm">
-                      Add backstory in the character&apos;s <span className="text-[#d5b35e]">History</span>{' '}
+                    <p className="text-sm text-dc-gold font-medium">No journal recorded yet</p>
+                    <p className="text-xs text-dc-ink/65 mt-1 max-w-sm">
+                      Add backstory in the character&apos;s <span className="text-dc-gold">History</span>{' '}
                       field, or let key events summarize here automatically as your story unfolds.
                     </p>
                   </div>
@@ -4897,15 +5733,15 @@ export default function App() {
 
       {/* Full-Screen Character Sheet Modal (Create & Edit) */}
       {isCharModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
-          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
-            <h2 className="font-semibold text-base text-[#d5b35e]">
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
+            <h2 className="font-semibold text-base text-dc-gold">
               {isCreatingNewChar ? 'Create New Character' : 'Character Sheet'}
             </h2>
             <button
               type="button"
               onClick={() => setIsCharModalOpen(false)}
-              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+              className="dc-modal-close-btn"
             >
               {isCreatingNewChar ? 'Cancel' : 'Close'}
             </button>
@@ -4917,20 +5753,29 @@ export default function App() {
           >
             {/* 1. Name */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Name</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-dc-gold">Name</label>
+                <FieldCharCounter
+                  length={editName.length}
+                  max={FIELD_LIMITS.characterName}
+                />
+              </div>
               <input
                 type="text"
                 required
+                maxLength={FIELD_LIMITS.characterName}
                 value={editName}
-                onChange={(e) => setEditName(e.target.value)}
+                onChange={(e) =>
+                  setEditName(e.target.value.slice(0, FIELD_LIMITS.characterName))
+                }
                 placeholder="Character's name..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               />
             </div>
 
             {/* 2. Gender */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Gender</label>
+              <label className="block text-xs font-medium text-dc-gold mb-1">Gender</label>
               <div className="grid grid-cols-2 gap-2">
                 {(['Male', 'Female'] as Gender[]).map((g) => (
                   <button
@@ -4939,8 +5784,8 @@ export default function App() {
                     onClick={() => setEditGender(g)}
                     className={`py-2.5 rounded-xl text-sm font-medium border transition-colors ${
                       editGender === g
-                        ? 'bg-[#9d0812] border-[#d5b35e] text-white'
-                        : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/70 hover:text-[#d5b35e]'
+                        ? 'bg-dc-crimson border-dc-gold text-white'
+                        : 'bg-dc-surface border-dc-burgundy text-dc-ink/70 hover:text-dc-gold'
                     }`}
                   >
                     {g}
@@ -4951,53 +5796,80 @@ export default function App() {
 
             {/* 3. Appearance */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Appearance</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-dc-gold">Appearance</label>
+                <FieldCharCounter
+                  length={editAppearance.length}
+                  max={FIELD_LIMITS.characterAppearance}
+                />
+              </div>
               <textarea
                 rows={3}
+                maxLength={FIELD_LIMITS.characterAppearance}
                 value={editAppearance}
-                onChange={(e) => setEditAppearance(e.target.value)}
+                onChange={(e) =>
+                  setEditAppearance(e.target.value.slice(0, FIELD_LIMITS.characterAppearance))
+                }
                 placeholder="Build, hair, eyes, clothing, notable details..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               />
             </div>
 
             {/* 4. Personality */}
             <div>
-              <label className="block text-xs font-medium text-[#d5b35e] mb-1">Personality</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-dc-gold">Personality</label>
+                <FieldCharCounter
+                  length={editPersonality.length}
+                  max={FIELD_LIMITS.characterPersonality}
+                />
+              </div>
               <textarea
                 rows={3}
+                maxLength={FIELD_LIMITS.characterPersonality}
                 value={editPersonality}
-                onChange={(e) => setEditPersonality(e.target.value)}
+                onChange={(e) =>
+                  setEditPersonality(e.target.value.slice(0, FIELD_LIMITS.characterPersonality))
+                }
                 placeholder="Traits, demeanor, flaws, speech style..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               />
             </div>
 
             {/* 5. History */}
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-[#d5b35e]">History</label>
-                <span className="text-[11px] text-[#f4efe6]/55">
-                  Seeds the first entry of the Story Journal
-                </span>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-dc-gold">History</label>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[11px] text-dc-ink/55 truncate">
+                    Seeds the first entry of the Story Journal
+                  </span>
+                  <FieldCharCounter
+                    length={editHistory.length}
+                    max={FIELD_LIMITS.characterHistory}
+                  />
+                </div>
               </div>
               <textarea
                 rows={3}
+                maxLength={FIELD_LIMITS.characterHistory}
                 value={editHistory}
-                onChange={(e) => setEditHistory(e.target.value)}
+                onChange={(e) =>
+                  setEditHistory(e.target.value.slice(0, FIELD_LIMITS.characterHistory))
+                }
                 placeholder="Backstory, past events, and established facts before the chat begins..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               />
             </div>
 
             {/* 6. Setting (World Preset Selector & Custom Preset Creator) */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-[#d5b35e]">Setting</label>
+                <label className="block text-xs font-medium text-dc-gold">Setting</label>
                 <button
                   type="button"
                   onClick={() => handleOpenPresetCreator('new')}
-                  className="text-[11px] font-medium text-[#d5b35e] hover:text-white transition-colors"
+                  className="text-[11px] font-medium text-dc-gold hover:text-white transition-colors"
                 >
                   + Create New Preset
                 </button>
@@ -5006,7 +5878,7 @@ export default function App() {
               <select
                 value={editSettingPresetId}
                 onChange={(e) => handleSelectSettingPreset(e.target.value)}
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               >
                 {editSettingPresetId === '' && (
                   <option value="">Custom (Character-specific)</option>
@@ -5029,13 +5901,25 @@ export default function App() {
                 )}
               </select>
 
-              <textarea
-                rows={3}
-                value={editSetting}
-                onChange={(e) => setEditSetting(e.target.value)}
-                placeholder="World setting, era, atmosphere, and rules..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-dc-ink/55">Setting description</span>
+                  <FieldCharCounter
+                    length={editSetting.length}
+                    max={FIELD_LIMITS.settingDescription}
+                  />
+                </div>
+                <textarea
+                  rows={3}
+                  maxLength={FIELD_LIMITS.settingDescription}
+                  value={editSetting}
+                  onChange={(e) =>
+                    setEditSetting(e.target.value.slice(0, FIELD_LIMITS.settingDescription))
+                  }
+                  placeholder="World setting, era, atmosphere, and rules..."
+                  className="dc-input"
+                />
+              </div>
 
               {(() => {
                 const selectedCustomPreset = customSettingPresets.find(
@@ -5050,7 +5934,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleOpenPresetCreator('clone')}
-                      className="px-2.5 py-1 bg-[#171717] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 hover:border-[#d5b35e] rounded-lg text-[11px] font-medium transition-colors"
+                      className="px-2.5 py-1 bg-dc-surface hover:bg-dc-burgundy/45 text-dc-gold border border-dc-gold/35 hover:border-dc-gold rounded-lg text-[11px] font-medium transition-colors"
                     >
                       + Save as Custom Preset
                     </button>
@@ -5059,7 +5943,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleUpdateSelectedCustomPreset}
-                        className="px-2.5 py-1 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-[11px] font-medium transition-colors"
+                        className="dc-btn-primary px-2.5 py-1 rounded-lg text-[11px] font-medium"
                       >
                         Save Preset Changes
                       </button>
@@ -5069,7 +5953,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleDeleteSelectedCustomPreset}
-                        className="px-2.5 py-1 bg-[#171717] hover:bg-[#63050b]/60 text-[#f4efe6]/75 hover:text-[#d5b35e] border border-[#63050b] rounded-lg text-[11px] font-medium transition-colors ml-auto"
+                        className="px-2.5 py-1 bg-dc-surface hover:bg-dc-burgundy/60 text-dc-ink/75 hover:text-dc-gold border border-dc-burgundy rounded-lg text-[11px] font-medium transition-colors ml-auto"
                       >
                         Delete Preset
                       </button>
@@ -5079,38 +5963,66 @@ export default function App() {
               })()}
 
               {isPresetCreatorOpen && (
-                <div className="p-3 bg-[#171717] border border-[#d5b35e]/45 rounded-xl space-y-2.5">
+                <div className="p-3 bg-dc-surface border border-dc-gold/45 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#d5b35e]">
+                    <span className="text-xs font-semibold text-dc-gold">
                       {presetCreatorTitle}
                     </span>
                     <button
                       type="button"
                       onClick={resetPresetCreatorState}
-                      className="text-xs text-[#d5b35e]/75 hover:text-white"
+                      className="text-xs text-dc-gold/75 hover:text-white"
                     >
                       ✕
                     </button>
                   </div>
 
-                  <input
-                    type="text"
-                    value={newPresetName}
-                    onChange={(e) => setNewPresetName(e.target.value)}
-                    placeholder="Preset name (e.g., Gothic Academy, Space Noir)..."
-                    className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-lg text-base sm:text-sm text-white focus:outline-none"
-                  />
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-dc-gold/80">Preset Name</span>
+                      <FieldCharCounter
+                        length={newPresetName.length}
+                        max={FIELD_LIMITS.settingPresetName}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={FIELD_LIMITS.settingPresetName}
+                      value={newPresetName}
+                      onChange={(e) =>
+                        setNewPresetName(
+                          e.target.value.slice(0, FIELD_LIMITS.settingPresetName)
+                        )
+                      }
+                      placeholder="Preset name (e.g., Gothic Academy, Space Noir)..."
+                      className="dc-input-dark py-2 rounded-lg"
+                    />
+                  </div>
 
-                  <textarea
-                    rows={3}
-                    value={newPresetDescription}
-                    onChange={(e) => setNewPresetDescription(e.target.value)}
-                    placeholder="Concise, evocative world description for prompts..."
-                    className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-lg text-base sm:text-sm text-white focus:outline-none"
-                  />
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-dc-gold/80">World Description</span>
+                      <FieldCharCounter
+                        length={newPresetDescription.length}
+                        max={FIELD_LIMITS.settingDescription}
+                      />
+                    </div>
+                    <textarea
+                      rows={3}
+                      maxLength={FIELD_LIMITS.settingDescription}
+                      value={newPresetDescription}
+                      onChange={(e) =>
+                        setNewPresetDescription(
+                          e.target.value.slice(0, FIELD_LIMITS.settingDescription)
+                        )
+                      }
+                      placeholder="Concise, evocative world description for prompts..."
+                      className="dc-input-dark py-2 rounded-lg"
+                    />
+                  </div>
 
                   {presetCreatorError && (
-                    <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-lg px-2.5 py-1.5">
+                    <p className="text-xs text-dc-gold bg-dc-burgundy/50 border border-dc-crimson rounded-lg px-2.5 py-1.5">
                       {presetCreatorError}
                     </p>
                   )}
@@ -5119,14 +6031,14 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleSaveCustomSettingPreset}
-                      className="flex-1 py-2 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-xs font-semibold transition-colors"
+                      className="dc-btn-primary flex-1 py-2 rounded-lg text-xs"
                     >
                       Save Preset
                     </button>
                     <button
                       type="button"
                       onClick={resetPresetCreatorState}
-                      className="px-3 py-2 bg-[#000000] hover:bg-[#63050b]/40 text-[#f4efe6]/80 border border-[#63050b] rounded-lg text-xs font-medium transition-colors"
+                      className="px-3 py-2 bg-dc-bg hover:bg-dc-burgundy/40 text-dc-ink/80 border border-dc-burgundy rounded-lg text-xs font-medium transition-colors"
                     >
                       Cancel
                     </button>
@@ -5138,70 +6050,87 @@ export default function App() {
             {/* 7. Opening Scene */}
             <div>
               <div className="flex items-center justify-between mb-1 gap-2">
-                <label className="block text-xs font-medium text-[#d5b35e]">
+                <label className="block text-xs font-medium text-dc-gold">
                   Opening Scene
                 </label>
-                <span className="text-[11px] text-[#f4efe6]/55">
-                  Message #1 on start or reset
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[11px] text-dc-ink/55 truncate">
+                    Message #1 on start or reset
+                  </span>
+                  <FieldCharCounter
+                    length={editGreeting.length}
+                    max={FIELD_LIMITS.characterGreeting}
+                  />
+                </div>
               </div>
               <textarea
                 rows={4}
+                maxLength={FIELD_LIMITS.characterGreeting}
                 value={editGreeting}
-                onChange={(e) => setEditGreeting(e.target.value)}
+                onChange={(e) =>
+                  setEditGreeting(e.target.value.slice(0, FIELD_LIMITS.characterGreeting))
+                }
                 placeholder="Sets the initial meeting scene and optional first lines of dialogue — inserted as message #1 when starting or resetting the chat (use *asterisks* for actions and &quot;quotes&quot; for dialogue)..."
-                className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input"
               />
             </div>
 
             {/* Persistent Memories (Up to 3) */}
-            <div className="pt-1 border-t border-[#63050b]/60 space-y-2">
+            <div className="pt-1 border-t border-dc-burgundy/60 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-[#d5b35e]">
+                <label className="block text-xs font-medium text-dc-gold">
                   Persistent Memories (Up to 3)
                 </label>
-                <span className="text-[11px] text-[#f4efe6]/55">Optional canon anchors</span>
+                <span className="text-[11px] text-dc-ink/55">Optional canon anchors</span>
               </div>
-              <p className="text-[11px] text-[#f4efe6]/65 leading-relaxed">
+              <p className="text-[11px] text-dc-ink/65 leading-relaxed">
                 Short, high-importance canon events or decisions (e.g., marriage, betrayal, a war
                 starting in the world) that remain anchored in every prompt without needing repeated
                 chat turns or journal rewrites.
               </p>
               <div className="space-y-2">
                 {([0, 1, 2] as const).map((slotIndex) => (
-                  <input
-                    key={slotIndex}
-                    type="text"
-                    value={editMemories[slotIndex]}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setEditMemories((prev) => {
-                        const next: [string, string, string] = [...prev] as [
-                          string,
-                          string,
-                          string,
-                        ];
-                        next[slotIndex] = val;
-                        return next;
-                      });
-                    }}
-                    placeholder={`Memory ${slotIndex + 1} (optional)...`}
-                    className="w-full px-3 py-2 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-                  />
+                  <div key={slotIndex} className="space-y-1">
+                    <input
+                      type="text"
+                      maxLength={FIELD_LIMITS.persistentMemory}
+                      value={editMemories[slotIndex]}
+                      onChange={(e) => {
+                        const val = e.target.value.slice(0, FIELD_LIMITS.persistentMemory);
+                        setEditMemories((prev) => {
+                          const next: [string, string, string] = [...prev] as [
+                            string,
+                            string,
+                            string,
+                          ];
+                          next[slotIndex] = val;
+                          return next;
+                        });
+                      }}
+                      placeholder={`Memory ${slotIndex + 1} (optional)...`}
+                      className="dc-input py-2"
+                    />
+                    <div className="flex justify-end pr-0.5">
+                      <FieldCharCounter
+                        length={editMemories[slotIndex].length}
+                        max={FIELD_LIMITS.persistentMemory}
+                      />
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>
 
             {/* Player Persona Assignment */}
-            <div className="pt-1 border-t border-[#63050b]/60 space-y-1.5">
+            <div className="pt-1 border-t border-dc-burgundy/60 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-[#d5b35e]">
+                <label className="block text-xs font-medium text-dc-gold">
                   Player Persona
                 </label>
                 <button
                   type="button"
                   onClick={() => openNewPersonaForm({ returnToChar: true })}
-                  className="text-[11px] font-medium text-[#d5b35e] hover:text-white transition-colors"
+                  className="text-[11px] font-medium text-dc-gold hover:text-white transition-colors"
                 >
                   + New Persona
                 </button>
@@ -5212,7 +6141,7 @@ export default function App() {
                   onChange={(e) =>
                     setEditPersonaId(e.target.value ? Number(e.target.value) : undefined)
                   }
-                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input"
                 >
                   {personas.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -5221,17 +6150,26 @@ export default function App() {
                   ))}
                 </select>
               ) : (
-                <p className="text-xs text-[#f4efe6]/70">
+                <p className="text-xs text-dc-ink/70">
                   No persona created yet. Tap &quot;+ New Persona&quot; to create one.
                 </p>
               )}
             </div>
 
             {/* Compact Chat Style Selector */}
-            <div className="pt-1 border-t border-[#63050b]/60">
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-medium text-[#d5b35e]">Chat Style</label>
-                <span className="text-[11px] text-[#f4efe6]/55">Tone &amp; model</span>
+            <div className="pt-1 border-t border-dc-burgundy/60">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-medium text-dc-gold">Chat Style</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModelManagerError('');
+                    setIsApiModalOpen(true);
+                  }}
+                  className="text-[11px] font-medium text-dc-gold hover:text-white transition-colors"
+                >
+                  Configure style models →
+                </button>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 {CHAT_STYLE_IDS.map((styleId) => {
@@ -5248,14 +6186,14 @@ export default function App() {
                       onClick={() => setEditChatStyle(styleId)}
                       className={`px-2.5 py-2 rounded-xl text-left border transition-colors ${
                         isSelected
-                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
-                          : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/80 hover:border-[#d5b35e]/50'
+                          ? 'bg-dc-crimson border-dc-gold text-white'
+                          : 'bg-dc-surface border-dc-burgundy text-dc-ink/80 hover:border-dc-gold/50'
                       }`}
                     >
                       <div className="text-xs font-semibold">{preset.label}</div>
                       <div
                         className={`text-[10px] truncate mt-0.5 ${
-                          isSelected ? 'text-[#f5e7be]' : 'text-[#d5b35e]/75'
+                          isSelected ? 'text-dc-cream' : 'text-dc-gold/75'
                         }`}
                       >
                         {assignedModelName}
@@ -5266,18 +6204,27 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-2 pb-6 flex flex-col sm:flex-row gap-3">
+            <div className="pt-2 pb-6 flex flex-col sm:flex-row flex-wrap gap-3">
               <button
                 type="submit"
-                className="flex-1 py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
+                className="dc-btn-primary flex-1 py-3 px-4 text-sm"
               >
                 {isCreatingNewChar ? 'Save & Start Chat' : 'Save & Return to Chat'}
               </button>
               {!isCreatingNewChar && (
                 <button
                   type="button"
+                  onClick={handleDuplicateFromCharacterSheet}
+                  className="py-3 px-4 bg-dc-surface hover:bg-dc-burgundy/50 text-dc-gold hover:text-white border border-dc-gold/40 rounded-xl text-sm font-medium transition-colors"
+                >
+                  Duplicate Character
+                </button>
+              )}
+              {!isCreatingNewChar && (
+                <button
+                  type="button"
                   onClick={handleResetChat}
-                  className="py-3 px-4 bg-[#171717] hover:bg-[#63050b]/60 text-[#d5b35e] border border-[#63050b] rounded-xl text-sm font-medium transition-colors"
+                  className="py-3 px-4 bg-dc-surface hover:bg-dc-burgundy/60 text-dc-gold border border-dc-burgundy rounded-xl text-sm font-medium transition-colors"
                 >
                   Reset Chat &amp; Journal
                 </button>
@@ -5289,16 +6236,27 @@ export default function App() {
 
       {/* Full-Screen My Personas & Onboarding Modal */}
       {isPersonaModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
-          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
-            <h2 className="font-semibold text-base text-[#d5b35e]">
-              {isPersonaOnboardingRequired ? 'Create Your Persona' : 'My Personas'}
-            </h2>
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
+            <div>
+              {isPersonaOnboardingRequired && !apiKey.trim() && (
+                <div className="text-[10px] font-bold uppercase tracking-widest text-dc-gold/80">
+                  Step 1 of 2
+                </div>
+              )}
+              <h2 className="font-semibold text-base text-dc-gold">
+                {isPersonaOnboardingRequired
+                  ? 'Create Your Persona'
+                  : editingPersonaId === null
+                    ? 'Create New Persona'
+                    : 'My Personas'}
+              </h2>
+            </div>
             {(!isPersonaOnboardingRequired || personas.length > 0) && (
               <button
                 type="button"
                 onClick={closePersonaModal}
-                className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+                className="dc-modal-close-btn"
               >
                 {personaReturnToCharModal ? 'Back' : 'Close'}
               </button>
@@ -5307,8 +6265,8 @@ export default function App() {
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
             {isPersonaOnboardingRequired && (
-              <div className="p-3.5 bg-[#171717] border border-[#d5b35e]/50 rounded-xl text-xs text-[#f4efe6]/85 leading-relaxed">
-                <p className="font-semibold text-[#d5b35e] mb-1">Welcome to Dark Chat</p>
+              <div className="dc-card p-3.5 border-dc-gold/50 rounded-xl text-xs text-dc-ink/85 leading-relaxed">
+                <p className="font-semibold text-dc-gold mb-1">Welcome to Dark Chat</p>
                 <p>
                   Create your Player Persona first so characters know who you are, how you look,
                   and how to react to you. You can create additional personas anytime and assign
@@ -5317,107 +6275,120 @@ export default function App() {
               </div>
             )}
 
-            {!isPersonaOnboardingRequired && personas.length > 0 && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-[#d5b35e]">
-                    Saved Personas ({personas.length})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => openNewPersonaForm()}
-                    className="px-2.5 py-1 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-lg text-xs font-medium transition-colors"
-                  >
-                    + New Persona
-                  </button>
-                </div>
-
+            {!isPersonaOnboardingRequired &&
+              editingPersonaId !== null &&
+              personas.length > 0 && (
                 <div className="space-y-2">
-                  {personas.map((persona) => {
-                    const isEditingThis = editingPersonaId === persona.id;
-                    return (
-                      <div
-                        key={persona.id}
-                        className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
-                          isEditingThis
-                            ? 'bg-[#63050b]/40 border-[#d5b35e]/70'
-                            : 'bg-[#171717] border-[#63050b]/75'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => openEditPersonaForm(persona)}
-                          className="flex-1 text-left min-w-0"
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-dc-gold">
+                      Saved Personas ({personas.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openNewPersonaForm()}
+                      className="dc-btn-primary px-2.5 py-1 rounded-lg text-xs font-medium"
+                    >
+                      + New Persona
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {personas.map((persona) => {
+                      const isEditingThis = editingPersonaId === persona.id;
+                      return (
+                        <div
+                          key={persona.id}
+                          className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
+                            isEditingThis
+                              ? 'bg-dc-burgundy/40 border-dc-gold/70'
+                              : 'bg-dc-surface border-dc-burgundy/75'
+                          }`}
                         >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="font-medium text-sm text-white truncate">
-                              {persona.name}
-                            </span>
-                            <span className="text-[11px] text-[#d5b35e]/80 shrink-0">
-                              {persona.gender}
-                            </span>
-                            {persona.isDefault && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#9d0812]/50 border border-[#d5b35e]/35 text-[10px] text-[#f5e7be] shrink-0">
-                                Default
+                          <button
+                            type="button"
+                            onClick={() => openEditPersonaForm(persona)}
+                            className="flex-1 text-left min-w-0"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-medium text-sm text-white truncate">
+                                {persona.name}
                               </span>
+                              <span className="text-[11px] text-dc-gold/80 shrink-0">
+                                {persona.gender}
+                              </span>
+                              {persona.isDefault && (
+                                <span className="px-1.5 py-0.5 rounded bg-dc-crimson/50 border border-dc-gold/35 text-[10px] text-dc-cream shrink-0">
+                                  Default
+                                </span>
+                              )}
+                            </div>
+                            {persona.personality && (
+                              <p className="text-xs text-dc-ink/70 truncate mt-0.5">
+                                {persona.personality}
+                              </p>
+                            )}
+                          </button>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!persona.isDefault && (
+                              <button
+                                type="button"
+                                onClick={() => handleSetDefaultPersona(persona)}
+                                className="px-2 py-1 bg-dc-bg hover:bg-dc-burgundy/45 text-dc-gold border border-dc-gold/30 rounded-lg text-[11px] transition-colors"
+                              >
+                                Set Default
+                              </button>
+                            )}
+                            {personas.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePersona(persona)}
+                                title="Delete persona"
+                                className="p-1.5 text-dc-ink/55 hover:text-dc-gold rounded-lg hover:bg-dc-burgundy/50 text-xs"
+                              >
+                                ✕
+                              </button>
                             )}
                           </div>
-                          {persona.personality && (
-                            <p className="text-xs text-[#f4efe6]/70 truncate mt-0.5">
-                              {persona.personality}
-                            </p>
-                          )}
-                        </button>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {!persona.isDefault && (
-                            <button
-                              type="button"
-                              onClick={() => handleSetDefaultPersona(persona)}
-                              className="px-2 py-1 bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/30 rounded-lg text-[11px] transition-colors"
-                            >
-                              Set Default
-                            </button>
-                          )}
-                          {personas.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePersona(persona)}
-                              title="Delete persona"
-                              className="p-1.5 text-[#f4efe6]/55 hover:text-[#d5b35e] rounded-lg hover:bg-[#63050b]/50 text-xs"
-                            >
-                              ✕
-                            </button>
-                          )}
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             <form onSubmit={handleSavePersona} className="space-y-4 pt-1">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#d5b35e]">
-                  {editingPersonaId === null ? 'New Persona Details' : 'Edit Persona Details'}
-                </h3>
-              </div>
+              {editingPersonaId !== null && (
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-dc-gold">
+                    Edit Persona Details
+                  </h3>
+                </div>
+              )}
 
               <div>
-                <label className="block text-xs font-medium text-[#d5b35e] mb-1">Your Name</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-dc-gold">Your Name</label>
+                  <FieldCharCounter
+                    length={personaFormName.length}
+                    max={FIELD_LIMITS.personaName}
+                  />
+                </div>
                 <input
                   type="text"
                   required
+                  maxLength={FIELD_LIMITS.personaName}
                   value={personaFormName}
-                  onChange={(e) => setPersonaFormName(e.target.value)}
+                  onChange={(e) =>
+                    setPersonaFormName(e.target.value.slice(0, FIELD_LIMITS.personaName))
+                  }
                   placeholder="Enter your character name..."
-                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#d5b35e] mb-1">Gender</label>
+                <label className="block text-xs font-medium text-dc-gold mb-1">Gender</label>
                 <div className="grid grid-cols-2 gap-2">
                   {(['Female', 'Male'] as Gender[]).map((g) => (
                     <button
@@ -5426,8 +6397,8 @@ export default function App() {
                       onClick={() => setPersonaFormGender(g)}
                       className={`py-2.5 rounded-xl text-sm font-medium border transition-colors ${
                         personaFormGender === g
-                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
-                          : 'bg-[#171717] border-[#63050b] text-[#f4efe6]/70 hover:text-[#d5b35e]'
+                          ? 'bg-dc-crimson border-dc-gold text-white'
+                          : 'bg-dc-surface border-dc-burgundy text-dc-ink/70 hover:text-dc-gold'
                       }`}
                     >
                       {g}
@@ -5437,33 +6408,79 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#d5b35e] mb-1">
-                  Personality
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-dc-gold">
+                    Personality
+                  </label>
+                  <FieldCharCounter
+                    length={personaFormPersonality.length}
+                    max={FIELD_LIMITS.personaPersonality}
+                  />
+                </div>
                 <textarea
                   rows={3}
+                  maxLength={FIELD_LIMITS.personaPersonality}
                   value={personaFormPersonality}
-                  onChange={(e) => setPersonaFormPersonality(e.target.value)}
+                  onChange={(e) =>
+                    setPersonaFormPersonality(
+                      e.target.value.slice(0, FIELD_LIMITS.personaPersonality)
+                    )
+                  }
                   placeholder="How you act, speak, and carry yourself..."
-                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#d5b35e] mb-1">
-                  Appearance
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-dc-gold">
+                    Appearance
+                  </label>
+                  <FieldCharCounter
+                    length={personaFormAppearance.length}
+                    max={FIELD_LIMITS.personaAppearance}
+                  />
+                </div>
                 <textarea
                   rows={3}
+                  maxLength={FIELD_LIMITS.personaAppearance}
                   value={personaFormAppearance}
-                  onChange={(e) => setPersonaFormAppearance(e.target.value)}
+                  onChange={(e) =>
+                    setPersonaFormAppearance(
+                      e.target.value.slice(0, FIELD_LIMITS.personaAppearance)
+                    )
+                  }
                   placeholder="Your physical features, style, and outfit..."
-                  className="w-full px-3 py-2.5 bg-[#171717] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-dc-gold">
+                    Background
+                  </label>
+                  <FieldCharCounter
+                    length={personaFormBackground.length}
+                    max={FIELD_LIMITS.personaBackground}
+                  />
+                </div>
+                <textarea
+                  rows={3}
+                  maxLength={FIELD_LIMITS.personaBackground}
+                  value={personaFormBackground}
+                  onChange={(e) =>
+                    setPersonaFormBackground(
+                      e.target.value.slice(0, FIELD_LIMITS.personaBackground)
+                    )
+                  }
+                  placeholder="Past history, social position, titles, reputation, or role in the world..."
+                  className="dc-input"
                 />
               </div>
 
               {personas.length > 0 && (
-                <label className="flex items-center gap-2.5 text-xs text-[#f4efe6]/85 cursor-pointer select-none">
+                <label className="flex items-center gap-2.5 text-xs text-dc-ink/85 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={personaFormIsDefault}
@@ -5472,14 +6489,14 @@ export default function App() {
                       personas.length <= 1
                     }
                     onChange={(e) => setPersonaFormIsDefault(e.target.checked)}
-                    className="accent-[#9d0812] w-4 h-4 rounded"
+                    className="accent-dc-crimson w-4 h-4 rounded"
                   />
                   <span>Set as default persona for new characters</span>
                 </label>
               )}
 
               {personaFormError && (
-                <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-xl px-3 py-2">
+                <p className="text-xs text-dc-gold bg-dc-burgundy/50 border border-dc-crimson rounded-xl px-3 py-2">
                   {personaFormError}
                 </p>
               )}
@@ -5487,7 +6504,7 @@ export default function App() {
               <div className="pt-2 pb-6 flex gap-3">
                 <button
                   type="submit"
-                  className="flex-1 py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
+                  className="dc-btn-primary flex-1 py-3 text-sm"
                 >
                   {isPersonaOnboardingRequired
                     ? 'Save Persona & Continue'
@@ -5498,8 +6515,8 @@ export default function App() {
                 {(!isPersonaOnboardingRequired || personas.length > 0) && (
                   <button
                     type="button"
-                    onClick={closePersonaModal}
-                    className="px-4 py-3 bg-[#171717] hover:bg-[#63050b]/50 text-[#d5b35e] border border-[#63050b] rounded-xl text-sm font-medium transition-colors"
+                    onClick={handleCancelPersonaForm}
+                    className="px-4 py-3 bg-dc-surface hover:bg-dc-burgundy/50 text-dc-gold border border-dc-burgundy rounded-xl text-sm font-medium transition-colors"
                   >
                     Cancel
                   </button>
@@ -5512,13 +6529,13 @@ export default function App() {
 
       {/* Full-Screen Settings Modal */}
       {isSettingsModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
-          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
-            <h2 className="font-semibold text-base text-[#d5b35e]">Settings</h2>
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
+            <h2 className="font-semibold text-base text-dc-gold">Settings</h2>
             <button
               type="button"
               onClick={() => setIsSettingsModalOpen(false)}
-              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+              className="dc-modal-close-btn"
             >
               Done
             </button>
@@ -5526,10 +6543,10 @@ export default function App() {
 
           <div className="flex-1 overflow-y-auto p-4 space-y-5 max-w-2xl w-full mx-auto">
             {/* Summary / Journal Model Selector Card */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl space-y-3">
+            <div className="dc-card p-4 space-y-3">
               <div>
-                <h3 className="text-sm font-semibold text-[#d5b35e]">Journal Summary Model</h3>
-                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                <h3 className="text-sm font-semibold text-dc-gold">Journal Summary Model</h3>
+                <p className="text-xs text-dc-ink/75 mt-1">
                   Choose which model builds and updates the Story Journal. Use a fast free model
                   here while keeping your uncensored or paid model for main chat turns.
                 </p>
@@ -5537,7 +6554,7 @@ export default function App() {
               <select
                 value={summaryModel}
                 onChange={(e) => setSummaryModel(e.target.value)}
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input-dark"
               >
                 <optgroup label="Built-in Free Models">
                   {FREE_MODELS.map((m) => (
@@ -5559,12 +6576,12 @@ export default function App() {
             </div>
 
             {/* Sliding Context Window Card */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl space-y-3">
+            <div className="dc-card p-4 space-y-3">
               <div>
-                <h3 className="text-sm font-semibold text-[#d5b35e]">
+                <h3 className="text-sm font-semibold text-dc-gold">
                   Context Window (Payload Control)
                 </h3>
-                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                <p className="text-xs text-dc-ink/75 mt-1">
                   Send only the Story Journal plus the most recent messages on each turn to keep
                   API payloads fast and lightweight.
                 </p>
@@ -5572,7 +6589,7 @@ export default function App() {
               <select
                 value={contextWindowSize}
                 onChange={(e) => setContextWindowSize(Number(e.target.value))}
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                className="dc-input-dark"
               >
                 {WINDOW_SIZE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -5583,10 +6600,10 @@ export default function App() {
             </div>
 
             {/* Auto-Journal Toggle Card */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl flex items-center justify-between gap-4">
+            <div className="dc-card p-4 flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-[#d5b35e]">Auto-Update Story Journal</h3>
-                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                <h3 className="text-sm font-semibold text-dc-gold">Auto-Update Story Journal</h3>
+                <p className="text-xs text-dc-ink/75 mt-1">
                   Automatically fold older messages into the character&apos;s Story Journal every{' '}
                   {JOURNAL_BATCH_THRESHOLD} turns outside the active window.
                 </p>
@@ -5598,25 +6615,25 @@ export default function App() {
                 onClick={() => setAutoJournalEnabled((prev) => !prev)}
                 className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors duration-200 ease-in-out focus:outline-none ${
                   autoJournalEnabled
-                    ? 'bg-[#9d0812] border-[#d5b35e]/70'
-                    : 'bg-[#000000] border-[#63050b]'
+                    ? 'bg-dc-crimson border-dc-gold/70'
+                    : 'bg-dc-bg border-dc-burgundy'
                 }`}
               >
                 <span
                   className={`pointer-events-none inline-block h-6 w-6 transform rounded-full shadow-md transition duration-200 ease-in-out ${
                     autoJournalEnabled
-                      ? 'translate-x-5 bg-[#d5b35e]'
-                      : 'translate-x-0 bg-[#f4efe6]/70'
+                      ? 'translate-x-5 bg-dc-gold'
+                      : 'translate-x-0 bg-dc-ink/70'
                   }`}
                 />
               </button>
             </div>
 
             {/* Suggested Replies Toggle Card */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl flex items-center justify-between gap-4">
+            <div className="dc-card p-4 flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-[#d5b35e]">Suggested Replies</h3>
-                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                <h3 className="text-sm font-semibold text-dc-gold">Suggested Replies</h3>
+                <p className="text-xs text-dc-ink/75 mt-1">
                   Generate 2 persona-tailored reply options above the input box after each AI
                   response.
                 </p>
@@ -5628,29 +6645,29 @@ export default function App() {
                 onClick={() => setSuggestionsEnabled((prev) => !prev)}
                 className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors duration-200 ease-in-out focus:outline-none ${
                   suggestionsEnabled
-                    ? 'bg-[#9d0812] border-[#d5b35e]/70'
-                    : 'bg-[#000000] border-[#63050b]'
+                    ? 'bg-dc-crimson border-dc-gold/70'
+                    : 'bg-dc-bg border-dc-burgundy'
                 }`}
               >
                 <span
                   className={`pointer-events-none inline-block h-6 w-6 transform rounded-full shadow-md transition duration-200 ease-in-out ${
                     suggestionsEnabled
-                      ? 'translate-x-5 bg-[#d5b35e]'
-                      : 'translate-x-0 bg-[#f4efe6]/70'
+                      ? 'translate-x-5 bg-dc-gold'
+                      : 'translate-x-0 bg-dc-ink/70'
                   }`}
                 />
               </button>
             </div>
 
             {/* Explicit Prompt Caching Toggle Card */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl flex items-center justify-between gap-4">
+            <div className="dc-card p-4 flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-[#d5b35e]">
+                <h3 className="text-sm font-semibold text-dc-gold">
                   Explicit Prompt Caching (cache_control)
                 </h3>
-                <p className="text-xs text-[#f4efe6]/75 mt-1">
+                <p className="text-xs text-dc-ink/75 mt-1">
                   Adds{' '}
-                  <code className="text-[#d5b35e] font-mono text-[11px]">
+                  <code className="text-dc-gold font-mono text-[11px]">
                     cache_control: &#123; type: &quot;ephemeral&quot; &#125;
                   </code>{' '}
                   breakpoints to static and slow-changing prompt blocks for models that require
@@ -5665,28 +6682,28 @@ export default function App() {
                 onClick={() => setPromptCachingEnabled((prev) => !prev)}
                 className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border transition-colors duration-200 ease-in-out focus:outline-none ${
                   promptCachingEnabled
-                    ? 'bg-[#9d0812] border-[#d5b35e]/70'
-                    : 'bg-[#000000] border-[#63050b]'
+                    ? 'bg-dc-crimson border-dc-gold/70'
+                    : 'bg-dc-bg border-dc-burgundy'
                 }`}
               >
                 <span
                   className={`pointer-events-none inline-block h-6 w-6 transform rounded-full shadow-md transition duration-200 ease-in-out ${
                     promptCachingEnabled
-                      ? 'translate-x-5 bg-[#d5b35e]'
-                      : 'translate-x-0 bg-[#f4efe6]/70'
+                      ? 'translate-x-5 bg-dc-gold'
+                      : 'translate-x-0 bg-dc-ink/70'
                   }`}
                 />
               </button>
             </div>
 
             {/* Style Preset Prompts Editor */}
-            <div className="p-4 bg-[#171717] border border-[#63050b]/75 rounded-2xl space-y-3">
+            <div className="dc-card p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#d5b35e]">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-dc-gold">
                     Chat Style Prompts
                   </h3>
-                  <p className="text-[11px] text-[#f4efe6]/70 mt-0.5">
+                  <p className="text-[11px] text-dc-ink/70 mt-0.5">
                     Edit tone &amp; pacing instructions for each preset.
                   </p>
                 </div>
@@ -5701,7 +6718,7 @@ export default function App() {
                       },
                     }))
                   }
-                  className="text-xs text-[#d5b35e]/80 hover:text-[#d5b35e] shrink-0"
+                  className="text-xs text-dc-gold/80 hover:text-dc-gold shrink-0"
                 >
                   Restore Default
                 </button>
@@ -5718,8 +6735,8 @@ export default function App() {
                       onClick={() => setEditingSettingsStyle(styleId)}
                       className={`py-2 px-2 rounded-xl text-xs font-medium border transition-colors ${
                         isActiveTab
-                          ? 'bg-[#9d0812] border-[#d5b35e] text-white'
-                          : 'bg-[#000000] border-[#63050b] text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                          ? 'bg-dc-crimson border-dc-gold text-white'
+                          : 'bg-dc-bg border-dc-burgundy text-dc-ink/75 hover:text-dc-gold'
                       }`}
                     >
                       {preset.label}
@@ -5728,23 +6745,30 @@ export default function App() {
                 })}
               </div>
 
-              <div className="text-[11px] text-[#d5b35e]/80 flex items-center justify-between gap-2">
-                <span>
+              <div className="text-[11px] text-dc-gold/80 flex items-center justify-between gap-2">
+                <span className="shrink-0">
                   Editing:{' '}
                   <strong className="text-white">
                     {MODEL_PROMPTS.STYLE_PRESETS[editingSettingsStyle].label}
                   </strong>
                 </span>
-                <span className="truncate font-mono text-[10px] text-[#f4efe6]/65">
-                  Model: {getModelDisplayName(styleConfigs[editingSettingsStyle].model, customModels)}
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="truncate font-mono text-[10px] text-dc-ink/65">
+                    Model: {getModelDisplayName(styleConfigs[editingSettingsStyle].model, customModels)}
+                  </span>
+                  <FieldCharCounter
+                    length={styleConfigs[editingSettingsStyle].prompt.length}
+                    max={FIELD_LIMITS.chatStylePrompt}
+                  />
+                </div>
               </div>
 
               <textarea
                 rows={6}
+                maxLength={FIELD_LIMITS.chatStylePrompt}
                 value={styleConfigs[editingSettingsStyle].prompt}
                 onChange={(e) => {
-                  const value = e.target.value;
+                  const value = e.target.value.slice(0, FIELD_LIMITS.chatStylePrompt);
                   setStyleConfigs((prev) => ({
                     ...prev,
                     [editingSettingsStyle]: {
@@ -5754,23 +6778,90 @@ export default function App() {
                   }));
                 }}
                 placeholder={`Enter custom instructions for ${MODEL_PROMPTS.STYLE_PRESETS[editingSettingsStyle].label} style...`}
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl font-mono text-xs text-[#f4efe6] leading-relaxed focus:outline-none"
+                className="w-full px-3 py-2.5 bg-dc-bg border border-dc-burgundy focus:border-dc-gold rounded-xl font-mono text-xs text-dc-ink leading-relaxed focus:outline-none"
               />
             </div>
 
-            {isPersisted !== null && (
-              <p className="text-[11px] text-[#f4efe6]/55 text-center">
-                {isPersisted
-                  ? 'Browser persistent storage is active for your local stories.'
-                  : 'Use Export / Import in the menu regularly to back up your stories.'}
+            {/* Restore Defaults Card */}
+            <div className="dc-card p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-dc-gold">Restore Defaults</h3>
+                <p className="text-xs text-dc-ink/75 mt-1">
+                  Reset app settings and custom setting presets to defaults, with an option to
+                  re-seed original characters. Your OpenRouter API key and personas are never
+                  deleted.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const restoreSettingsOnlyDefaults = async (): Promise<SettingPreset[]> => {
+                    setStyleConfigs(buildDefaultStyleConfigs(FREE_MODELS[0].id));
+                    setSummaryModel(FREE_MODELS[1].id);
+                    setContextWindowSize(12);
+                    setAutoJournalEnabled(true);
+                    setSuggestionsEnabled(true);
+                    setPromptCachingEnabled(true);
+                    return loadDefaultSettingPresets({ replaceExisting: true });
+                  };
+
+                  setConfirmDialog({
+                    title: 'Restore Defaults',
+                    message:
+                      'Reset chat style prompts, models, context window, toggles, and custom setting presets back to defaults? Your OpenRouter API key and personas are preserved. Choosing "Settings + Original Characters" will also re-seed the default characters alongside your existing ones without deleting your current stories.',
+                    confirmLabel: 'Restore Settings Only',
+                    secondaryLabel: 'Settings + Original Characters',
+                    onConfirm: async () => {
+                      await restoreSettingsOnlyDefaults();
+                    },
+                    onSecondary: async () => {
+                      const reloadedPresets = await restoreSettingsOnlyDefaults();
+                      const { firstCharId } = await seedDefaultCharactersFromConfig({
+                        basePresets: reloadedPresets,
+                        defaultPersonaId: defaultPersona?.id,
+                      });
+                      localStorage.setItem('dc_defaults_seeded', 'true');
+                      const refreshedChars = await refreshCharactersState();
+                      if (firstCharId !== null) {
+                        setActiveCharId(firstCharId);
+                      } else if (refreshedChars[0]?.id !== undefined) {
+                        setActiveCharId(refreshedChars[0].id);
+                      }
+                    },
+                  });
+                }}
+                className="px-3.5 py-2 bg-dc-bg hover:bg-dc-burgundy/45 text-dc-gold hover:text-white border border-dc-gold/45 rounded-xl text-xs font-semibold transition-colors shrink-0 self-start sm:self-center"
+              >
+                Restore Defaults
+              </button>
+            </div>
+
+            <div className="space-y-1.5 text-center">
+              {isPersisted !== null && (
+                <p className="text-[11px] text-dc-ink/55">
+                  {isPersisted
+                    ? 'Browser persistent storage is active for your local stories.'
+                    : 'Use Export / Import in the menu regularly to back up your stories.'}
+                </p>
+              )}
+              <p className="text-[11px] text-dc-ink/60">
+                Dark Chat is open source —{' '}
+                <a
+                  href="https://github.com/MariannaJan/browser-openrouter-ai-chat"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-dc-gold hover:text-white underline underline-offset-2 transition-colors"
+                >
+                  View source on GitHub ↗
+                </a>
               </p>
-            )}
+            </div>
 
             <div className="pb-6">
               <button
                 type="button"
                 onClick={() => setIsSettingsModalOpen(false)}
-                className="w-full py-3 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
+                className="dc-btn-primary w-full py-3 text-sm"
               >
                 Save Settings
               </button>
@@ -5781,42 +6872,66 @@ export default function App() {
 
       {/* Models & API Key Modal */}
       {isApiModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[55] flex items-center justify-center p-4">
           <div
-            className="fixed inset-0 bg-[#000000]/80 backdrop-blur-xs"
+            className="dc-backdrop"
             onClick={() => setIsApiModalOpen(false)}
           />
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#171717] border border-[#d5b35e]/40 rounded-2xl p-5 space-y-4 z-10 shadow-2xl">
+          <div className="dc-card relative w-full max-w-md max-h-[90dvh] overflow-y-auto border-dc-gold/40 p-5 space-y-4 z-10 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold text-base text-[#d5b35e]">Models &amp; API Key</h2>
+              <h2 className="font-semibold text-base text-dc-gold">Models &amp; API Key</h2>
               <button
                 type="button"
                 onClick={() => setIsApiModalOpen(false)}
-                className="text-[#d5b35e]/75 hover:text-white text-sm"
+                className="text-dc-gold/75 hover:text-white text-sm"
               >
                 ✕
               </button>
             </div>
 
             {/* 1. OpenRouter API Key */}
-            <div>
-              <label className="block text-xs text-[#d5b35e] mb-1">OpenRouter API Key</label>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-or-v1-..."
-                className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
-              />
-              <p className="text-[11px] text-[#f4efe6]/60 mt-1">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs text-dc-gold">OpenRouter API Key</label>
+                {apiKey.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setIsModelsKeyGuideExpanded((prev) => !prev)}
+                    className="text-[11px] font-medium text-dc-gold/85 hover:text-white transition-colors"
+                  >
+                    {isModelsKeyGuideExpanded ? 'Hide free key guide' : 'Get a free key?'}
+                  </button>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  type={showModelsApiKeyText ? 'text' : 'password'}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="sk-or-v1-..."
+                  className="dc-input-dark pl-3 pr-14"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowModelsApiKeyText((prev) => !prev)}
+                  aria-label={showModelsApiKeyText ? 'Hide API key' : 'Show API key'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 rounded-lg bg-dc-surface hover:bg-dc-burgundy/45 border border-dc-burgundy text-[11px] font-medium text-dc-gold transition-colors"
+                >
+                  {showModelsApiKeyText ? 'Hide' : 'Show'}
+                </button>
+              </div>
+              <p className="text-[11px] text-dc-ink/60">
                 Stored locally in your browser only. Never sent to any third-party server.
               </p>
+              {(!apiKey.trim() || isModelsKeyGuideExpanded) && <OpenRouterFreeKeyGuide />}
             </div>
 
             {/* 2. Add Custom Model / @preset */}
-            <div className="pt-3 border-t border-[#63050b]/70 space-y-3">
+            <div className="pt-3 border-t border-dc-burgundy/70 space-y-3">
               <form onSubmit={handleAddCustomModel} className="space-y-2.5">
-                <div className="text-xs font-semibold text-[#d5b35e]">
+                <div className="text-xs font-semibold text-dc-gold">
                   Add Custom Model / @preset
                 </div>
 
@@ -5825,7 +6940,7 @@ export default function App() {
                   value={newModelSlug}
                   onChange={(e) => setNewModelSlug(e.target.value)}
                   placeholder="e.g., anthropic/claude-sonnet-4 or @preset/roleplay"
-                  className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input-dark py-2"
                 />
 
                 <input
@@ -5833,18 +6948,18 @@ export default function App() {
                   value={newModelLabel}
                   onChange={(e) => setNewModelLabel(e.target.value)}
                   placeholder="Optional label..."
-                  className="w-full px-3 py-2 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input-dark py-2"
                 />
 
                 {modelManagerError && (
-                  <p className="text-xs text-[#d5b35e] bg-[#63050b]/50 border border-[#9d0812] rounded-lg px-2.5 py-1.5">
+                  <p className="text-xs text-dc-gold bg-dc-burgundy/50 border border-dc-crimson rounded-lg px-2.5 py-1.5">
                     {modelManagerError}
                   </p>
                 )}
 
                 <button
                   type="submit"
-                  className="w-full py-2 bg-[#63050b] hover:bg-[#9d0812] text-[#f4efe6] border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                  className="w-full py-2 bg-dc-burgundy hover:bg-dc-crimson text-dc-ink border border-dc-gold/35 rounded-xl text-xs font-semibold transition-colors"
                 >
                   Add Custom Model
                 </button>
@@ -5852,14 +6967,14 @@ export default function App() {
 
               {customModels.length > 0 && (
                 <div className="space-y-1.5 pt-1">
-                  <div className="text-[11px] font-medium text-[#d5b35e]/85">
+                  <div className="text-[11px] font-medium text-dc-gold/85">
                     Saved Custom Models
                   </div>
                   <div className="space-y-1.5">
                     {customModels.map((cm) => (
                       <div
                         key={cm.id ?? cm.slug}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#000000] border border-[#63050b]/80"
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-dc-bg border border-dc-burgundy/80"
                       >
                         <div className="min-w-0">
                           {cm.label ? (
@@ -5867,7 +6982,7 @@ export default function App() {
                               <div className="text-xs font-medium text-white truncate">
                                 {cm.label}
                               </div>
-                              <div className="text-[11px] font-mono text-[#f4efe6]/60 truncate">
+                              <div className="text-[11px] font-mono text-dc-ink/60 truncate">
                                 {cm.slug}
                               </div>
                             </>
@@ -5878,7 +6993,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleRemoveCustomModel(cm)}
-                          className="px-2.5 py-1 rounded-lg bg-[#171717] hover:bg-[#9d0812] text-[#d5b35e] hover:text-white border border-[#63050b] text-[11px] font-medium shrink-0 transition-colors"
+                          className="px-2.5 py-1 rounded-lg bg-dc-surface hover:bg-dc-crimson text-dc-gold hover:text-white border border-dc-burgundy text-[11px] font-medium shrink-0 transition-colors"
                         >
                           Delete
                         </button>
@@ -5890,8 +7005,8 @@ export default function App() {
             </div>
 
             {/* 3. Model Dropdowns (Chat Style Models & Journal Summary Model) */}
-            <div className="space-y-3 pt-3 border-t border-[#63050b]/70">
-              <div className="text-xs font-semibold text-[#d5b35e]">Chat Style Models</div>
+            <div className="space-y-3 pt-3 border-t border-dc-burgundy/70">
+              <div className="text-xs font-semibold text-dc-gold">Chat Style Models</div>
               {CHAT_STYLE_IDS.map((styleId) => {
                 const preset = MODEL_PROMPTS.STYLE_PRESETS[styleId];
                 const currentSlug = styleConfigs[styleId].model;
@@ -5901,10 +7016,10 @@ export default function App() {
                 return (
                   <div key={styleId}>
                     <div className="flex items-center justify-between mb-1">
-                      <label className="flex items-center gap-1.5 text-xs text-[#d5b35e]">
+                      <label className="flex items-center gap-1.5 text-xs text-dc-gold">
                         <span>{preset.label} Model</span>
                         {isActiveCharStyle && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#9d0812]/50 text-[#f5e7be] border border-[#d5b35e]/30">
+                          <span className="text-[10px] px-1.5 py-px rounded bg-dc-crimson/50 text-dc-cream border border-dc-gold/30">
                             Active
                           </span>
                         )}
@@ -5913,7 +7028,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleRemoveCustomModel(matchedCustom)}
-                          className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
+                          className="text-[11px] text-dc-gold hover:text-white font-medium"
                         >
                           Remove Custom
                         </button>
@@ -5922,7 +7037,7 @@ export default function App() {
                     <select
                       value={currentSlug}
                       onChange={(e) => assignModelToStyle(styleId, e.target.value)}
-                      className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                      className="dc-input-dark"
                     >
                       <optgroup label="Built-in Free Models">
                         {FREE_MODELS.map((m) => (
@@ -5946,14 +7061,14 @@ export default function App() {
               })}
 
               {/* Journal Summary Model Selector */}
-              <div className="pt-2 border-t border-[#63050b]/60">
+              <div className="pt-2 border-t border-dc-burgundy/60">
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs text-[#d5b35e]">Journal Summary Model</label>
+                  <label className="text-xs text-dc-gold">Journal Summary Model</label>
                   {selectedCustomSummaryModel && (
                     <button
                       type="button"
                       onClick={() => handleRemoveCustomModel(selectedCustomSummaryModel)}
-                      className="text-[11px] text-[#d5b35e] hover:text-white font-medium"
+                      className="text-[11px] text-dc-gold hover:text-white font-medium"
                     >
                       Remove Custom
                     </button>
@@ -5962,7 +7077,7 @@ export default function App() {
                 <select
                   value={summaryModel}
                   onChange={(e) => setSummaryModel(e.target.value)}
-                  className="w-full px-3 py-2.5 bg-[#000000] border border-[#63050b] focus:border-[#d5b35e] rounded-xl text-base sm:text-sm text-white focus:outline-none"
+                  className="dc-input-dark"
                 >
                   <optgroup label="Built-in Free Models">
                     {FREE_MODELS.map((m) => (
@@ -5985,7 +7100,7 @@ export default function App() {
             </div>
 
             {isPersisted !== null && (
-              <p className="text-[11px] text-[#f4efe6]/55 text-center">
+              <p className="text-[11px] text-dc-ink/55 text-center">
                 {isPersisted
                   ? 'Browser persistent storage is active for your local stories.'
                   : 'Use Export / Import in the menu regularly to back up your stories.'}
@@ -5995,7 +7110,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsApiModalOpen(false)}
-              className="w-full py-2.5 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 font-semibold rounded-xl text-sm transition-colors"
+              className="dc-btn-primary w-full py-2.5 text-sm"
             >
               Done
             </button>
@@ -6003,20 +7118,136 @@ export default function App() {
         </div>
       )}
 
+      {/* Step 2 Onboarding Modal: Connect OpenRouter API Key */}
+      {isApiOnboardingOpen && (
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-widest text-dc-gold/80">
+                Step 2 of 2
+              </div>
+              <h2 className="font-semibold text-base text-dc-gold">
+                Connect OpenRouter API Key
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setApiOnboardingError('');
+                setIsApiOnboardingOpen(false);
+              }}
+              className="dc-modal-close-btn"
+            >
+              Skip for now
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
+            <div className="dc-card p-3.5 border-dc-gold/50 rounded-xl text-xs text-dc-ink/85 leading-relaxed">
+              <p className="font-semibold text-dc-gold mb-1">One last step before chatting</p>
+              <p>
+                Dark Chat connects directly from your browser to OpenRouter using your personal API
+                key. Your key stays in local browser storage only and is never shared elsewhere.
+              </p>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmedKey = apiOnboardingKeyDraft.trim();
+                if (!trimmedKey) {
+                  setApiOnboardingError(
+                    'Paste your OpenRouter API key (sk-or-v1-...) or tap Skip for now.'
+                  );
+                  return;
+                }
+                setApiKey(trimmedKey);
+                setError('');
+                setApiOnboardingError('');
+                setIsApiOnboardingOpen(false);
+              }}
+              className="dc-card p-4 border-dc-burgundy/80 space-y-3"
+            >
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-wider text-dc-gold mb-1">
+                  Already have a key?
+                </div>
+                <label className="block text-xs text-dc-ink/75 mb-1.5">
+                  Paste your OpenRouter API key below
+                </label>
+                <div className="relative">
+                  <input
+                    type={showApiOnboardingKeyText ? 'text' : 'password'}
+                    value={apiOnboardingKeyDraft}
+                    onChange={(e) => {
+                      setApiOnboardingKeyDraft(e.target.value);
+                      if (apiOnboardingError) setApiOnboardingError('');
+                    }}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="sk-or-v1-..."
+                    className="dc-input-dark pl-3 pr-14"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiOnboardingKeyText((prev) => !prev)}
+                    aria-label={showApiOnboardingKeyText ? 'Hide API key' : 'Show API key'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 rounded-lg bg-dc-surface hover:bg-dc-burgundy/45 border border-dc-burgundy text-[11px] font-medium text-dc-gold transition-colors"
+                  >
+                    {showApiOnboardingKeyText ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-dc-ink/60 mt-1.5">
+                  Stored locally in your browser only. Never uploaded or sent to any third-party
+                  server.
+                </p>
+              </div>
+
+              {apiOnboardingError && (
+                <p className="text-xs text-dc-gold bg-dc-burgundy/50 border border-dc-crimson rounded-xl px-3 py-2">
+                  {apiOnboardingError}
+                </p>
+              )}
+
+              <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="submit"
+                  className="dc-btn-primary flex-1 py-3 text-sm"
+                >
+                  Save Key &amp; Start Chatting
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiOnboardingError('');
+                    setIsApiOnboardingOpen(false);
+                  }}
+                  className="px-4 py-3 bg-dc-bg hover:bg-dc-burgundy/45 text-dc-gold border border-dc-burgundy rounded-xl text-sm font-medium transition-colors"
+                >
+                  Skip for now
+                </button>
+              </div>
+            </form>
+
+            <OpenRouterFreeKeyGuide />
+          </div>
+        </div>
+      )}
+
       {/* Full-Screen Export & Import Modal */}
       {isExportImportModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#000000] flex flex-col">
-          <div className="px-4 py-3 bg-[#171717] border-b border-[#63050b]/80 flex items-center justify-between shrink-0">
+        <div className="dc-modal-screen">
+          <div className="dc-modal-header">
             <div>
-              <h2 className="font-semibold text-base text-[#d5b35e]">Export &amp; Import</h2>
-              <p className="text-[11px] text-[#f4efe6]/60">
+              <h2 className="font-semibold text-base text-dc-gold">Export &amp; Import</h2>
+              <p className="text-[11px] text-dc-ink/60">
                 Back up your full setup, share character profiles, or save chat transcripts
               </p>
             </div>
             <button
               type="button"
               onClick={() => setIsExportImportModalOpen(false)}
-              className="px-3 py-1.5 text-xs bg-[#000000] hover:bg-[#63050b]/45 text-[#d5b35e] border border-[#d5b35e]/35 rounded-lg"
+              className="dc-modal-close-btn"
             >
               Close
             </button>
@@ -6024,7 +7255,7 @@ export default function App() {
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
             {/* Tab Switcher */}
-            <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#171717] border border-[#63050b]/80 rounded-xl">
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-dc-surface border border-dc-burgundy/80 rounded-xl">
               <button
                 type="button"
                 onClick={() => {
@@ -6033,8 +7264,8 @@ export default function App() {
                 }}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
                   exportImportTab === 'export'
-                    ? 'bg-[#9d0812] text-white border border-[#d5b35e]/45'
-                    : 'text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                    ? 'bg-dc-crimson text-white border border-dc-gold/45'
+                    : 'text-dc-ink/75 hover:text-dc-gold'
                 }`}
               >
                 Export
@@ -6047,8 +7278,8 @@ export default function App() {
                 }}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors ${
                   exportImportTab === 'import'
-                    ? 'bg-[#9d0812] text-white border border-[#d5b35e]/45'
-                    : 'text-[#f4efe6]/75 hover:text-[#d5b35e]'
+                    ? 'bg-dc-crimson text-white border border-dc-gold/45'
+                    : 'text-dc-ink/75 hover:text-dc-gold'
                 }`}
               >
                 Import
@@ -6060,8 +7291,8 @@ export default function App() {
               <div
                 className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
                   exportImportFeedback.kind === 'error'
-                    ? 'bg-[#63050b]/55 border-[#9d0812] text-[#f4efe6]'
-                    : 'bg-[#171717] border-[#d5b35e]/60 text-[#d5b35e]'
+                    ? 'bg-dc-burgundy/55 border-dc-crimson text-dc-ink'
+                    : 'bg-dc-surface border-dc-gold/60 text-dc-gold'
                 }`}
               >
                 <span>{exportImportFeedback.message}</span>
@@ -6075,16 +7306,23 @@ export default function App() {
               </div>
             )}
 
+            {/* Security Note */}
+            <div className="px-3.5 py-2.5 rounded-xl bg-dc-surface border border-dc-gold/30 text-[11px] text-dc-ink/75 leading-relaxed">
+              <strong className="text-dc-gold">Security note:</strong> For your safety,
+              OpenRouter API keys are never included in exported JSON backups. Restoring on a new
+              browser or device only requires re-entering your API key.
+            </div>
+
             {exportImportTab === 'export' ? (
               <div className="space-y-4 pb-6">
                 {/* 1. Full Backup */}
-                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                <section className="dc-card p-4 border-dc-burgundy/80 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <h3 className="text-sm font-semibold text-[#d5b35e]">
+                      <h3 className="text-sm font-semibold text-dc-gold">
                         Full Backup (JSON)
                       </h3>
-                      <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                      <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                         Exports everything needed to resume on another machine: all{' '}
                         {characters.length} character{characters.length === 1 ? '' : 's'}, chat
                         histories, Story Journals, personas, custom world presets, custom models,
@@ -6095,19 +7333,19 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleExportFullBackup}
-                    className="w-full py-2.5 px-4 bg-[#9d0812] hover:bg-[#63050b] text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                    className="dc-btn-primary w-full py-2.5 px-4 text-xs"
                   >
                     Download Full Backup (.json)
                   </button>
                 </section>
 
                 {/* 2. Export Chosen Characters */}
-                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                <section className="dc-card p-4 border-dc-burgundy/80 space-y-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-[#d5b35e]">
+                    <h3 className="text-sm font-semibold text-dc-gold">
                       Export Chosen Characters (JSON)
                     </h3>
-                    <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                    <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                       Pick specific characters to share or archive, either with their full chat
                       history &amp; Story Journal or as clean character setups ready for a fresh
                       start.
@@ -6121,14 +7359,14 @@ export default function App() {
                       onClick={() => setExportCharactersMode('characters-with-chats')}
                       className={`p-2.5 rounded-xl border text-left transition-colors ${
                         exportCharactersMode === 'characters-with-chats'
-                          ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
-                          : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/75 hover:border-[#d5b35e]/45'
+                          ? 'bg-dc-burgundy/55 border-dc-gold text-white'
+                          : 'bg-dc-bg border-dc-burgundy/70 text-dc-ink/75 hover:border-dc-gold/45'
                       }`}
                     >
-                      <div className="text-xs font-semibold text-[#d5b35e]">
+                      <div className="text-xs font-semibold text-dc-gold">
                         Characters + Chats &amp; Journal
                       </div>
-                      <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                      <div className="text-[11px] text-dc-ink/65 mt-0.5">
                         Includes messages, Story Journal, linked personas &amp; custom presets
                       </div>
                     </button>
@@ -6138,14 +7376,14 @@ export default function App() {
                       onClick={() => setExportCharactersMode('characters-setup-only')}
                       className={`p-2.5 rounded-xl border text-left transition-colors ${
                         exportCharactersMode === 'characters-setup-only'
-                          ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
-                          : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/75 hover:border-[#d5b35e]/45'
+                          ? 'bg-dc-burgundy/55 border-dc-gold text-white'
+                          : 'bg-dc-bg border-dc-burgundy/70 text-dc-ink/75 hover:border-dc-gold/45'
                       }`}
                     >
-                      <div className="text-xs font-semibold text-[#d5b35e]">
+                      <div className="text-xs font-semibold text-dc-gold">
                         Character Setups Only
                       </div>
-                      <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                      <div className="text-[11px] text-dc-ink/65 mt-0.5">
                         Sheet, memories, greeting &amp; initial history only (no chat messages)
                       </div>
                     </button>
@@ -6153,7 +7391,7 @@ export default function App() {
 
                   {/* Select All / Deselect All */}
                   <div className="flex items-center justify-between text-xs pt-1">
-                    <span className="text-[#f4efe6]/75">
+                    <span className="text-dc-ink/75">
                       Selected {selectedExportCharIds.length} of {characters.length}
                     </span>
                     <div className="flex items-center gap-2">
@@ -6166,15 +7404,15 @@ export default function App() {
                               .filter((id): id is number => typeof id === 'number')
                           )
                         }
-                        className="text-[11px] font-medium text-[#d5b35e] hover:text-white"
+                        className="text-[11px] font-medium text-dc-gold hover:text-white"
                       >
                         Select All
                       </button>
-                      <span className="text-[#63050b]">•</span>
+                      <span className="text-dc-burgundy">•</span>
                       <button
                         type="button"
                         onClick={() => setSelectedExportCharIds([])}
-                        className="text-[11px] font-medium text-[#f4efe6]/65 hover:text-white"
+                        className="text-[11px] font-medium text-dc-ink/65 hover:text-white"
                       >
                         Deselect All
                       </button>
@@ -6196,8 +7434,8 @@ export default function App() {
                           key={charId}
                           className={`flex items-center justify-between gap-3 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
                             isChecked
-                              ? 'bg-[#63050b]/35 border-[#d5b35e]/60'
-                              : 'bg-[#000000] border-[#63050b]/60 hover:border-[#d5b35e]/35'
+                              ? 'bg-dc-burgundy/35 border-dc-gold/60'
+                              : 'bg-dc-bg border-dc-burgundy/60 hover:border-dc-gold/35'
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
@@ -6211,19 +7449,19 @@ export default function App() {
                                     : [...prev, charId]
                                 )
                               }
-                              className="w-4 h-4 accent-[#9d0812] shrink-0"
+                              className="w-4 h-4 accent-dc-crimson shrink-0"
                             />
                             <div className="min-w-0">
                               <div className="text-xs font-medium text-white truncate">
                                 {char.name}
                               </div>
-                              <div className="text-[10px] text-[#f4efe6]/55">
+                              <div className="text-[10px] text-dc-ink/55">
                                 {styleLabel} • {msgCount} message{msgCount === 1 ? '' : 's'}
                               </div>
                             </div>
                           </div>
                           {char.id === activeCharId && (
-                            <span className="text-[10px] px-1.5 py-0.5 bg-[#000000] border border-[#d5b35e]/40 text-[#d5b35e] rounded shrink-0">
+                            <span className="text-[10px] px-1.5 py-0.5 bg-dc-bg border border-dc-gold/40 text-dc-gold rounded shrink-0">
                               Active
                             </span>
                           )}
@@ -6236,19 +7474,19 @@ export default function App() {
                     type="button"
                     disabled={selectedExportCharIds.length === 0}
                     onClick={handleExportChosenCharacters}
-                    className="w-full py-2.5 px-4 bg-[#000000] hover:bg-[#63050b]/55 disabled:opacity-45 text-[#d5b35e] border border-[#d5b35e]/45 rounded-xl text-xs font-semibold transition-colors"
+                    className="w-full py-2.5 px-4 bg-dc-bg hover:bg-dc-burgundy/55 disabled:opacity-45 text-dc-gold border border-dc-gold/45 rounded-xl text-xs font-semibold transition-colors"
                   >
                     Export Selected ({selectedExportCharIds.length}) as JSON
                   </button>
                 </section>
 
                 {/* 3. Export Active Chat Transcript (.txt / .md) */}
-                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                <section className="dc-card p-4 border-dc-burgundy/80 space-y-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-[#d5b35e]">
+                    <h3 className="text-sm font-semibold text-dc-gold">
                       Export Active Chat Transcript
                     </h3>
-                    <p className="text-xs text-[#f4efe6]/70 mt-1 leading-relaxed">
+                    <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                       {activeChar
                         ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) and Story Journal in a readable format.`
                         : 'Select an active character to export their chat transcript.'}
@@ -6259,7 +7497,7 @@ export default function App() {
                       type="button"
                       disabled={!activeChar}
                       onClick={handleExportActiveChatTxt}
-                      className="py-2.5 px-3 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-45 text-[#f4efe6] border border-[#d5b35e]/40 rounded-xl text-xs font-semibold transition-colors"
+                      className="py-2.5 px-3 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-45 text-dc-ink border border-dc-gold/40 rounded-xl text-xs font-semibold transition-colors"
                     >
                       Export .txt
                     </button>
@@ -6267,7 +7505,7 @@ export default function App() {
                       type="button"
                       disabled={!activeChar}
                       onClick={handleExportActiveChatMd}
-                      className="py-2.5 px-3 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-45 text-[#d5b35e] border border-[#d5b35e]/40 rounded-xl text-xs font-semibold transition-colors"
+                      className="dc-btn-secondary py-2.5 px-3 text-xs font-semibold"
                     >
                       Export .md
                     </button>
@@ -6277,13 +7515,13 @@ export default function App() {
             ) : (
               <div className="space-y-4 pb-6">
                 {/* 1. File Picker */}
-                <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
+                <section className="dc-card p-4 border-dc-burgundy/80 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-sm font-semibold text-[#d5b35e]">
+                      <h3 className="text-sm font-semibold text-dc-gold">
                         Choose JSON File
                       </h3>
-                      <p className="text-xs text-[#f4efe6]/70 mt-0.5">
+                      <p className="text-xs text-dc-ink/70 mt-0.5">
                         Supports Dark Chat full backups, character exports, and legacy v11 backups.
                       </p>
                     </div>
@@ -6295,7 +7533,7 @@ export default function App() {
                           setSelectedImportCharIndexes([]);
                           setExportImportFeedback(null);
                         }}
-                        className="text-xs text-[#f4efe6]/65 hover:text-white shrink-0"
+                        className="text-xs text-dc-ink/65 hover:text-white shrink-0"
                       >
                         Clear
                       </button>
@@ -6313,7 +7551,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => importFileInputRef.current?.click()}
-                    className="w-full py-3 px-4 bg-[#000000] hover:bg-[#63050b]/40 text-[#d5b35e] border border-dashed border-[#d5b35e]/55 rounded-xl text-xs font-semibold transition-colors"
+                    className="w-full py-3 px-4 bg-dc-bg hover:bg-dc-burgundy/40 text-dc-gold border border-dashed border-dc-gold/55 rounded-xl text-xs font-semibold transition-colors"
                   >
                     {parsedImport
                       ? `Loaded: ${parsedImport.fileName} (Choose Another File)`
@@ -6324,10 +7562,10 @@ export default function App() {
                 {/* 2. File Summary & Import Workflows */}
                 {parsedImport && (
                   <>
-                    <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-2.5">
+                    <section className="dc-card p-4 border-dc-burgundy/80 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-sm font-semibold text-[#d5b35e]">File Summary</h3>
-                        <span className="px-2 py-0.5 rounded bg-[#63050b] border border-[#d5b35e]/35 text-[10px] font-semibold text-[#d5b35e]">
+                        <h3 className="text-sm font-semibold text-dc-gold">File Summary</h3>
+                        <span className="px-2 py-0.5 rounded bg-dc-burgundy border border-dc-gold/35 text-[10px] font-semibold text-dc-gold">
                           {parsedImport.isLegacy
                             ? 'Legacy v11 Backup'
                             : parsedImport.exportType === 'full-backup'
@@ -6339,34 +7577,34 @@ export default function App() {
                       </div>
 
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
-                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                        <div className="p-2 bg-dc-bg border border-dc-burgundy/60 rounded-xl">
                           <div className="text-sm font-bold text-white">
                             {parsedImport.characters.length}
                           </div>
-                          <div className="text-[10px] text-[#f4efe6]/60">Characters</div>
+                          <div className="text-[10px] text-dc-ink/60">Characters</div>
                         </div>
-                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                        <div className="p-2 bg-dc-bg border border-dc-burgundy/60 rounded-xl">
                           <div className="text-sm font-bold text-white">
                             {parsedImport.messages.length}
                           </div>
-                          <div className="text-[10px] text-[#f4efe6]/60">Messages</div>
+                          <div className="text-[10px] text-dc-ink/60">Messages</div>
                         </div>
-                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                        <div className="p-2 bg-dc-bg border border-dc-burgundy/60 rounded-xl">
                           <div className="text-sm font-bold text-white">
                             {parsedImport.personas.length}
                           </div>
-                          <div className="text-[10px] text-[#f4efe6]/60">Personas</div>
+                          <div className="text-[10px] text-dc-ink/60">Personas</div>
                         </div>
-                        <div className="p-2 bg-[#000000] border border-[#63050b]/60 rounded-xl">
+                        <div className="p-2 bg-dc-bg border border-dc-burgundy/60 rounded-xl">
                           <div className="text-sm font-bold text-white">
                             {parsedImport.customSettingPresets.length}
                           </div>
-                          <div className="text-[10px] text-[#f4efe6]/60">World Presets</div>
+                          <div className="text-[10px] text-dc-ink/60">World Presets</div>
                         </div>
                       </div>
 
                       {parsedImport.exportedAt && (
-                        <p className="text-[11px] text-[#f4efe6]/55">
+                        <p className="text-[11px] text-dc-ink/55">
                           Exported: {new Date(parsedImport.exportedAt).toLocaleString()}
                           {parsedImport.customModelsCount > 0
                             ? ` • Custom Models: ${parsedImport.customModelsCount}`
@@ -6375,8 +7613,8 @@ export default function App() {
                       )}
                     </section>
 
-                    <section className="p-4 bg-[#171717] border border-[#63050b]/80 rounded-2xl space-y-3">
-                      <h3 className="text-sm font-semibold text-[#d5b35e]">Import Action</h3>
+                    <section className="dc-card p-4 border-dc-burgundy/80 space-y-3">
+                      <h3 className="text-sm font-semibold text-dc-gold">Import Action</h3>
 
                       <div className="space-y-2">
                         {parsedImport.exportType === 'full-backup' && (
@@ -6385,14 +7623,14 @@ export default function App() {
                             onClick={() => setImportMode('full-backup')}
                             className={`w-full p-3 rounded-xl border text-left transition-colors ${
                               importMode === 'full-backup'
-                                ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
-                                : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                                ? 'bg-dc-burgundy/55 border-dc-gold text-white'
+                                : 'bg-dc-bg border-dc-burgundy/70 text-dc-ink/80 hover:border-dc-gold/45'
                             }`}
                           >
-                            <div className="text-xs font-semibold text-[#d5b35e]">
+                            <div className="text-xs font-semibold text-dc-gold">
                               Import Full Backup (Replaces Current Library)
                             </div>
-                            <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                            <div className="text-[11px] text-dc-ink/65 mt-0.5">
                               Restores all characters, chats, Story Journals, personas, models,
                               world presets, and settings. Requires confirmation.
                             </div>
@@ -6405,14 +7643,14 @@ export default function App() {
                             onClick={() => setImportMode('characters-with-chats')}
                             className={`w-full p-3 rounded-xl border text-left transition-colors ${
                               importMode === 'characters-with-chats'
-                                ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
-                                : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                                ? 'bg-dc-burgundy/55 border-dc-gold text-white'
+                                : 'bg-dc-bg border-dc-burgundy/70 text-dc-ink/80 hover:border-dc-gold/45'
                             }`}
                           >
-                            <div className="text-xs font-semibold text-[#d5b35e]">
+                            <div className="text-xs font-semibold text-dc-gold">
                               Import Chosen Characters with Chats
                             </div>
-                            <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                            <div className="text-[11px] text-dc-ink/65 mt-0.5">
                               Adds selected characters, their messages, and Story Journals to your
                               existing library without deleting current characters.
                             </div>
@@ -6424,14 +7662,14 @@ export default function App() {
                           onClick={() => setImportMode('characters-setup-only')}
                           className={`w-full p-3 rounded-xl border text-left transition-colors ${
                             importMode === 'characters-setup-only'
-                              ? 'bg-[#63050b]/55 border-[#d5b35e] text-white'
-                              : 'bg-[#000000] border-[#63050b]/70 text-[#f4efe6]/80 hover:border-[#d5b35e]/45'
+                              ? 'bg-dc-burgundy/55 border-dc-gold text-white'
+                              : 'bg-dc-bg border-dc-burgundy/70 text-dc-ink/80 hover:border-dc-gold/45'
                           }`}
                         >
-                          <div className="text-xs font-semibold text-[#d5b35e]">
+                          <div className="text-xs font-semibold text-dc-gold">
                             Import Chosen Characters as Available Characters (Start Fresh)
                           </div>
-                          <div className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+                          <div className="text-[11px] text-dc-ink/65 mt-0.5">
                             Imports character sheets, memories, initial history, and opening
                             greeting only — ignoring saved chat history.
                           </div>
@@ -6439,9 +7677,9 @@ export default function App() {
                       </div>
 
                       {importMode !== 'full-backup' && (
-                        <div className="space-y-2 pt-1 border-t border-[#63050b]/60">
+                        <div className="space-y-2 pt-1 border-t border-dc-burgundy/60">
                           <div className="flex items-center justify-between text-xs">
-                            <span className="text-[#f4efe6]/75">
+                            <span className="text-dc-ink/75">
                               Select characters ({selectedImportCharIndexes.length} of{' '}
                               {parsedImport.characters.length})
                             </span>
@@ -6453,15 +7691,15 @@ export default function App() {
                                     parsedImport.characters.map((_, idx) => idx)
                                   )
                                 }
-                                className="text-[11px] font-medium text-[#d5b35e] hover:text-white"
+                                className="text-[11px] font-medium text-dc-gold hover:text-white"
                               >
                                 Select All
                               </button>
-                              <span className="text-[#63050b]">•</span>
+                              <span className="text-dc-burgundy">•</span>
                               <button
                                 type="button"
                                 onClick={() => setSelectedImportCharIndexes([])}
-                                className="text-[11px] font-medium text-[#f4efe6]/65 hover:text-white"
+                                className="text-[11px] font-medium text-dc-ink/65 hover:text-white"
                               >
                                 Deselect All
                               </button>
@@ -6489,8 +7727,8 @@ export default function App() {
                                   key={idx}
                                   className={`flex items-center justify-between gap-3 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
                                     isChecked
-                                      ? 'bg-[#63050b]/35 border-[#d5b35e]/60'
-                                      : 'bg-[#000000] border-[#63050b]/60 hover:border-[#d5b35e]/35'
+                                      ? 'bg-dc-burgundy/35 border-dc-gold/60'
+                                      : 'bg-dc-bg border-dc-burgundy/60 hover:border-dc-gold/35'
                                   }`}
                                 >
                                   <div className="flex items-center gap-2.5 min-w-0">
@@ -6504,13 +7742,13 @@ export default function App() {
                                             : [...prev, idx]
                                         )
                                       }
-                                      className="w-4 h-4 accent-[#9d0812] shrink-0"
+                                      className="w-4 h-4 accent-dc-crimson shrink-0"
                                     />
                                     <div className="min-w-0">
                                       <div className="text-xs font-medium text-white truncate">
                                         {charName}
                                       </div>
-                                      <div className="text-[10px] text-[#f4efe6]/55">
+                                      <div className="text-[10px] text-dc-ink/55">
                                         {importMode === 'characters-with-chats'
                                           ? `${msgCount} message${msgCount === 1 ? '' : 's'}${hasJournal ? ' • Has Story Journal' : ''}`
                                           : rawChar?.greeting?.trim()
@@ -6533,7 +7771,7 @@ export default function App() {
                           (importMode !== 'full-backup' && selectedImportCharIndexes.length === 0)
                         }
                         onClick={handleRunSelectedImport}
-                        className="w-full py-2.5 px-4 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-45 text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                        className="dc-btn-primary w-full py-2.5 px-4 text-xs"
                       >
                         {isImporting
                           ? 'Importing...'
@@ -6556,20 +7794,20 @@ export default function App() {
       {confirmDialog && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
           <div
-            className="fixed inset-0 bg-[#000000]/80 backdrop-blur-xs"
+            className="dc-backdrop"
             onClick={() => {
               if (!isConfirmBusy) setConfirmDialog(null);
             }}
           />
-          <div className="relative w-full max-w-sm bg-[#171717] border border-[#d5b35e]/45 rounded-2xl p-5 space-y-4 z-10 shadow-2xl">
-            <h3 className="font-semibold text-base text-[#d5b35e]">{confirmDialog.title}</h3>
-            <p className="text-xs text-[#f4efe6]/85 leading-relaxed">{confirmDialog.message}</p>
+          <div className="dc-card relative w-full max-w-sm border-dc-gold/45 p-5 space-y-4 z-10 shadow-2xl">
+            <h3 className="font-semibold text-base text-dc-gold">{confirmDialog.title}</h3>
+            <p className="text-xs text-dc-ink/85 leading-relaxed">{confirmDialog.message}</p>
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 disabled={isConfirmBusy}
                 onClick={() => setConfirmDialog(null)}
-                className="px-3.5 py-2 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-50 text-[#f4efe6]/85 border border-[#63050b] rounded-xl text-xs font-medium transition-colors"
+                className="px-3.5 py-2 bg-dc-bg hover:bg-dc-burgundy/45 disabled:opacity-50 text-dc-ink/85 border border-dc-burgundy rounded-xl text-xs font-medium transition-colors"
               >
                 Cancel
               </button>
@@ -6588,7 +7826,7 @@ export default function App() {
                       setConfirmDialog(null);
                     }
                   }}
-                  className="px-3.5 py-2 bg-[#000000] hover:bg-[#63050b]/45 disabled:opacity-50 text-[#d5b35e] border border-[#d5b35e]/45 rounded-xl text-xs font-semibold transition-colors"
+                  className="dc-btn-secondary px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
                 >
                   {confirmDialog.secondaryLabel}
                 </button>
@@ -6606,7 +7844,7 @@ export default function App() {
                     setConfirmDialog(null);
                   }
                 }}
-                className="px-4 py-2 bg-[#9d0812] hover:bg-[#63050b] disabled:opacity-50 text-white border border-[#d5b35e]/35 rounded-xl text-xs font-semibold transition-colors"
+                className="dc-btn-primary px-4 py-2 text-xs disabled:opacity-50"
               >
                 {isConfirmBusy ? 'Working...' : confirmDialog.confirmLabel}
               </button>
