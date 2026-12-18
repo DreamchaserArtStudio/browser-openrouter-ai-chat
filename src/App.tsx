@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import Dexie, { type Table } from 'dexie';
 import './App.css';
 import {
@@ -27,15 +27,25 @@ import {
   type UserPersona,
 } from './types/chat';
 import {
+  JOURNAL_MAX_TOKENS,
   buildDefaultStyleConfigs,
   buildDerivedCharacterName,
+  buildJournalOpenRouterRequestConfig,
+  buildJournalSystemInstruction,
+  buildJournalUserPrompt,
   downloadFileContent,
   fetchDefaultSettingPresetsFromConfig,
+  finalizeJournalText,
+  formatCharacterHistoryForJournalTranscript,
   getAllSettingPresets,
+  getClampedCharacterHistory,
+  getEffectiveStoryJournal,
   getModelDisplayName,
   getOrCreateCharacterJournalSessionId,
   getOrCreateCharacterSessionId,
+  hasRealStoryJournal,
   isFreeModelId,
+  migrateRemovedModelId,
   normalizeCustomSettingPresets,
   normalizeMemories,
   parseSuggestionsResponse,
@@ -44,6 +54,7 @@ import {
   resolveChatStyle,
   sanitizeExportFilename,
   stripTrailingInnerThoughts,
+  trimJournalToSentenceBoundary,
 } from './utils/roleplayHelpers';
 
 export type {
@@ -274,7 +285,6 @@ const WINDOW_SIZE_OPTIONS = [
 ];
 
 const JOURNAL_BATCH_THRESHOLD = 10;
-const JOURNAL_MAX_TOKENS = 3200;
 
 // --- 4. Model Prompts (Centralized & Easy to Edit) ---
 export const MODEL_PROMPTS = {
@@ -318,12 +328,15 @@ export const MODEL_PROMPTS = {
 
     const staticAndSettingBlock = `${MODEL_PROMPTS.STATIC_BASE_SYSTEM_PROMPT.trim()}${styleSection}${settingSection}`;
 
+    const charHistory = getClampedCharacterHistory(char.history);
     const personaBackground = (persona.background || '').trim();
     const characterAndPersonaBlock = `--- ACTIVE CHARACTER SHEET ---
 Name: ${char.name}
 Gender: ${char.gender}
 Appearance: ${char.appearance}
-Personality: ${char.personality}
+Personality: ${char.personality}${
+      charHistory ? `\nHistory: ${charHistory}` : ''
+    }
 
 --- USER / PLAYER PERSONA ---
 Name: ${persona.name}
@@ -336,7 +349,7 @@ Appearance: ${persona.appearance}${
     const nonEmptyMemories = normalizeMemories(char.memories)
       .map((m) => m.trim())
       .filter(Boolean);
-    const effectiveJournal = (char.journal || char.history || '').trim();
+    const effectiveJournal = getEffectiveStoryJournal(char);
 
     const dynamicSections: string[] = [];
     if (nonEmptyMemories.length > 0) {
@@ -429,36 +442,11 @@ Appearance: ${persona.appearance}${
   },
 
   // Static, character-agnostic system instruction for Story Journal creation, incremental updates, and full rebuilds
-  buildJournalSystemInstruction(): string {
-    return `You are a concise story chronicler maintaining a compact canon memory log for an interactive two-character roleplay between a player persona and an AI character (whose names are given in the user prompt).
-
-Output & Length Rules:
-- Write 2 to 4 short, dense paragraphs (target 140–240 words total; never exceed 280 words).
-- Write in third-person past tense using the player's and character's names consistently.
-- Output ONLY the narrative paragraphs. No title, headers, bullet points, word counts, or intro/outro remarks.
-
-What to Preserve & Merge:
-- Keep core backstory facts from the existing journal/history, established relationship status, emotional turning points, promises, secrets revealed, injuries, locations, key items, and unresolved plot threads.
-- Fold new events chronologically into the existing chronicle, compressing older resolved details so the total length stays compact.
-
-What to Omit:
-- Cut small talk, moment-by-moment choreography, sensory filler, inner monologue nuances already reflected in actions, and verbatim dialogue quotes.`;
-  },
+  buildJournalSystemInstruction,
 
   // User prompt payload for Story Journal generation (least mutable -> most mutable):
   // 1. Character & player names  2. Normalized existing journal  3. New transcript batch
-  buildJournalUserPrompt(
-    charName: string,
-    personaName: string,
-    existingJournal: string,
-    formattedTranscript: string
-  ): string {
-    const normalizedJournal = existingJournal.trim();
-    const actorsHeader = `CHARACTER: ${charName}\nPLAYER PERSONA: ${personaName}`;
-    return normalizedJournal
-      ? `${actorsHeader}\n\nEXISTING JOURNAL (PRESERVE CORE CANON & COMPRESS):\n${normalizedJournal}\n\n---\nNEW EVENTS TO MERGE:\n${formattedTranscript}\n\nWrite the updated, compact Story Journal (2–4 short paragraphs, max 280 words):`
-      : `${actorsHeader}\n\nSTORY EVENTS TO SUMMARIZE:\n${formattedTranscript}\n\nWrite the compact Story Journal (2–4 short paragraphs, max 280 words):`;
-  },
+  buildJournalUserPrompt,
 
   // Minimal, single-purpose system message for suggested replies
   SUGGESTED_REPLIES_SYSTEM_PROMPT:
@@ -556,8 +544,7 @@ const DEFAULT_CHARACTER: Omit<CharacterProfile, 'id'> = {
   greeting:
     '*The rain drums steadily against the tinted glass behind the bar as he slides a dark glass across the counter toward you, one eyebrow raised.* "You look like someone who walked through half the storm just to find a quiet corner. What brings you down to this side of town?"',
   chatStyle: DEFAULT_CHAT_STYLE,
-  journal:
-    'Julian Vance has spent the past three years running an off-the-grid information brokerage out of the lower city after walking away from a syndicate debt he refused to settle.',
+  journal: '',
   journalLastMessageId: 0,
   createdAt: Date.now(),
 };
@@ -723,6 +710,82 @@ function FieldCharCounter({
   );
 }
 
+function AutoResizeTextarea({
+  className = '',
+  value,
+  onInput,
+  rows = 3,
+  ...rest
+}: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastWidthRef = useRef<number>(0);
+
+  const syncHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const computed = window.getComputedStyle(el);
+    const borderY =
+      (parseFloat(computed.borderTopWidth) || 0) +
+      (parseFloat(computed.borderBottomWidth) || 0);
+    el.style.height = `${el.scrollHeight + borderY}px`;
+    lastWidthRef.current = el.clientWidth;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncHeight();
+  }, [value, syncHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+
+    let cancelled = false;
+    const handleResize = () => {
+      syncHeight();
+    };
+    window.addEventListener('resize', handleResize);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        if (el.clientWidth !== lastWidthRef.current) {
+          syncHeight();
+        }
+      });
+      observer.observe(el);
+    }
+
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready
+        .then(() => {
+          if (!cancelled) syncHeight();
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
+  }, [syncHeight]);
+
+  return (
+    <textarea
+      ref={textareaRef}
+      rows={rows}
+      value={value}
+      onInput={(e) => {
+        syncHeight();
+        onInput?.(e);
+      }}
+      className={`dc-textarea-autoresize ${className}`.trim()}
+      {...rest}
+    />
+  );
+}
+
 function OpenRouterFreeKeyGuide() {
   return (
     <div className="p-3.5 bg-dc-bg border border-dc-gold/35 rounded-xl space-y-2.5 text-xs text-dc-ink/85">
@@ -764,10 +827,13 @@ function OpenRouterFreeKeyGuide() {
         <li>
           Paste it above—free models (
           <code className="px-1 py-0.5 rounded bg-dc-surface text-dc-gold font-mono text-[10px]">
-            openrouter/free
+            nvidia/nemotron-3.5-super-vl:free
           </code>{' '}
-          and free Gemma / Nemotron models) are already selected by default so you can chat right
-          away at no cost.
+          and{' '}
+          <code className="px-1 py-0.5 rounded bg-dc-surface text-dc-gold font-mono text-[10px]">
+            openrouter/free
+          </code>
+          ) are already selected by default so you can chat right away at no cost.
         </li>
       </ol>
     </div>
@@ -785,7 +851,7 @@ export default function App() {
   const [showModelsApiKeyText, setShowModelsApiKeyText] = useState(false);
   const [isModelsKeyGuideExpanded, setIsModelsKeyGuideExpanded] = useState(false);
   const [styleConfigs, setStyleConfigs] = useState<StyleConfigs>(() => {
-    const legacyModel = localStorage.getItem('dc_model') || FREE_MODELS[0].id;
+    const legacyModel = migrateRemovedModelId(localStorage.getItem('dc_model'));
     const defaults = buildDefaultStyleConfigs(legacyModel);
     try {
       const saved = localStorage.getItem('dc_style_configs');
@@ -798,7 +864,7 @@ export default function App() {
           next[id] = {
             model:
               typeof entry.model === 'string' && entry.model.trim()
-                ? entry.model.trim()
+                ? migrateRemovedModelId(entry.model)
                 : defaults[id].model,
             prompt:
               typeof entry.prompt === 'string'
@@ -812,8 +878,8 @@ export default function App() {
       return defaults;
     }
   });
-  const [summaryModel, setSummaryModel] = useState(
-    () => localStorage.getItem('dc_summary_model') || FREE_MODELS[1].id
+  const [summaryModel, setSummaryModel] = useState(() =>
+    migrateRemovedModelId(localStorage.getItem('dc_summary_model'))
   );
   const [suggestionsEnabled, setSuggestionsEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem('dc_suggestions_enabled');
@@ -920,6 +986,7 @@ export default function App() {
   const [importMode, setImportMode] = useState<ImportMode>('full-backup');
   const [selectedImportCharIndexes, setSelectedImportCharIndexes] = useState<number[]>([]);
   const [isImporting, setIsImporting] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -958,6 +1025,7 @@ export default function App() {
   const journalUpdatingCharIdRef = useRef<number | null>(null);
   const copyFeedbackTimeoutRef = useRef<number | null>(null);
   const firstHighlightTimeoutRef = useRef<number | null>(null);
+  const toastTimeoutRef = useRef<number | null>(null);
 
   const activeChar = characters.find((c) => c.id === activeCharId) || null;
   const defaultPersona =
@@ -1133,11 +1201,18 @@ export default function App() {
                 typeof rawChar.personality === 'string' ? rawChar.personality : '';
               const charHistory = typeof rawChar.history === 'string' ? rawChar.history : '';
               const charGreeting = typeof rawChar.greeting === 'string' ? rawChar.greeting : '';
-              const charJournal = isWithChats
-                ? typeof rawChar.journal === 'string' && rawChar.journal.trim()
-                  ? rawChar.journal
-                  : charHistory
-                : charHistory;
+              const charJournal =
+                isWithChats &&
+                hasRealStoryJournal({
+                  journal: typeof rawChar.journal === 'string' ? rawChar.journal : '',
+                  history: charHistory,
+                  journalLastMessageId:
+                    typeof rawChar.journalLastMessageId === 'number'
+                      ? rawChar.journalLastMessageId
+                      : 0,
+                })
+                  ? await finalizeJournalText(rawChar.journal as string)
+                  : '';
 
               const resolvedSetting = resolveCharacterSetting(
                 {
@@ -1297,7 +1372,7 @@ export default function App() {
 
       const savedSummaryModel = localStorage.getItem('dc_summary_model');
       if (savedSummaryModel && !isKnownModel(savedSummaryModel)) {
-        setSummaryModel(FREE_MODELS[1].id);
+        setSummaryModel(FREE_MODELS[0].id);
       }
 
       const mergedPresets = await loadDefaultSettingPresets({ replaceExisting: false });
@@ -1356,6 +1431,26 @@ export default function App() {
       if (cancelled) return;
       setCharMessageCounts(counts);
 
+      // Normalize any legacy oversized journals persisted before the 2000-char cap
+      for (let i = 0; i < allChars.length; i += 1) {
+        const char = allChars[i];
+        if (
+          char.id !== undefined &&
+          hasRealStoryJournal(char) &&
+          typeof char.journal === 'string' &&
+          char.journal.trim().length > FIELD_LIMITS.storyJournal
+        ) {
+          const normalizedJournal = trimJournalToSentenceBoundary(
+            char.journal,
+            FIELD_LIMITS.storyJournal,
+            { requireCompleteSentence: true }
+          );
+          await db.characters.update(char.id, { journal: normalizedJournal });
+          allChars[i] = { ...char, journal: normalizedJournal };
+        }
+      }
+      if (cancelled) return;
+
       setCharacters(allChars);
       const savedCharId = Number(localStorage.getItem('dc_active_char_id'));
       const found = allChars.find((c) => c.id === savedCharId);
@@ -1407,6 +1502,9 @@ export default function App() {
       }
       if (firstHighlightTimeoutRef.current !== null) {
         window.clearTimeout(firstHighlightTimeoutRef.current);
+      }
+      if (toastTimeoutRef.current !== null) {
+        window.clearTimeout(toastTimeoutRef.current);
       }
     };
   }, []);
@@ -1551,16 +1649,17 @@ export default function App() {
     });
 
     if (summaryModel === target.slug) {
-      setSummaryModel(FREE_MODELS[1].id);
+      setSummaryModel(FREE_MODELS[0].id);
     }
   };
 
   // --- Sliding Context Builder ---
   const getSlidingContextMessages = (allMessages: ChatMessage[]) => {
-    if (contextWindowSize <= 0 || allMessages.length <= contextWindowSize) {
-      return allMessages;
+    const conversationMessages = allMessages.filter((m) => !m.isHistory);
+    if (contextWindowSize <= 0 || conversationMessages.length <= contextWindowSize) {
+      return conversationMessages;
     }
-    return allMessages.slice(-contextWindowSize);
+    return conversationMessages.slice(-contextWindowSize);
   };
 
   // --- Story Journal Generation & Persistence ---
@@ -1587,19 +1686,25 @@ export default function App() {
     const charId = char.id;
     const charStyleModel = styleConfigs[resolveChatStyle(char.chatStyle)].model;
     const activeSummaryModel = summaryModel.trim() || charStyleModel;
-    const baselineHistory = (char.history || '').trim();
-    const existingJournal = forceFull ? baselineHistory : (char.journal || baselineHistory).trim();
+    const baselineHistory = getClampedCharacterHistory(char.history);
+    const hasExistingJournal = hasRealStoryJournal(char);
+    const existingJournal = forceFull
+      ? ''
+      : hasExistingJournal
+        ? (char.journal || '').trim()
+        : '';
     const lastSummarizedId = forceFull ? 0 : char.journalLastMessageId || 0;
+    const nonHistoryMessages = allHistory.filter((m) => !m.isHistory);
 
     let targetMessages: ChatMessage[] = [];
     if (forceFull) {
-      targetMessages = allHistory;
+      targetMessages = nonHistoryMessages;
     } else if (contextWindowSize > 0) {
-      const cutoffIndex = Math.max(0, allHistory.length - contextWindowSize);
-      const outsideWindow = allHistory.slice(0, cutoffIndex);
+      const cutoffIndex = Math.max(0, nonHistoryMessages.length - contextWindowSize);
+      const outsideWindow = nonHistoryMessages.slice(0, cutoffIndex);
       targetMessages = outsideWindow.filter((m) => (m.id ?? 0) > lastSummarizedId);
     } else {
-      targetMessages = allHistory.filter((m) => (m.id ?? 0) > lastSummarizedId);
+      targetMessages = nonHistoryMessages.filter((m) => (m.id ?? 0) > lastSummarizedId);
     }
 
     if (targetMessages.length === 0) {
@@ -1612,7 +1717,7 @@ export default function App() {
     journalUpdatingCharIdRef.current = charId;
     setIsUpdatingJournal(true);
     if (!silent) {
-      setJournalStatus(`Updating story journal via ${activeSummaryModel}...`);
+      setJournalStatus(`Updating journal via ${activeSummaryModel}...`);
     }
 
     const charPersona: UserPersona =
@@ -1622,57 +1727,51 @@ export default function App() {
       defaultPersona ||
       FALLBACK_EMPTY_PERSONA;
 
-    const formattedTranscript = targetMessages
-      .map((m) => {
-        const speaker = m.role === 'user' ? charPersona.name : char.name;
-        if (m.type === 'thought') {
-          return MODEL_PROMPTS.formatPastInnerThought(char.name, m.content);
-        }
-        if (m.type === 'event') {
-          return MODEL_PROMPTS.formatPastEvent(m.content);
-        }
-        return `${speaker}: ${m.content}`;
-      })
-      .join('\n\n');
+    const transcriptEntries = targetMessages.map((m) => {
+      const speaker = m.role === 'user' ? charPersona.name : char.name;
+      if (m.type === 'thought') {
+        return MODEL_PROMPTS.formatPastInnerThought(char.name, m.content);
+      }
+      if (m.type === 'event') {
+        return MODEL_PROMPTS.formatPastEvent(m.content);
+      }
+      return `${speaker}: ${m.content}`;
+    });
+
+    // Include character history at most once: on the very first journal draft or full rebuild
+    const shouldIncludeHistoryInChunk =
+      Boolean(baselineHistory) && (forceFull || !hasExistingJournal);
+    const formattedTranscript = (
+      shouldIncludeHistoryInChunk
+        ? [
+            formatCharacterHistoryForJournalTranscript(char.name, baselineHistory),
+            ...transcriptEntries,
+          ]
+        : transcriptEntries
+    ).join('\n\n');
 
     const journalSystemInstruction = MODEL_PROMPTS.buildJournalSystemInstruction();
-    const journalSystemContent: ChatApiContent = promptCachingEnabled
-      ? [
-          {
-            type: 'text',
-            text: journalSystemInstruction,
-            cache_control: { type: 'ephemeral' },
-          },
-        ]
-      : journalSystemInstruction;
     const userPromptContent = MODEL_PROMPTS.buildJournalUserPrompt(
       char.name,
       charPersona.name,
       existingJournal,
       formattedTranscript
     );
+    const journalSessionId = getOrCreateCharacterJournalSessionId(charId);
 
     try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey.trim()}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': window.location.origin,
-          'X-Title': 'Dark Chat',
-        },
-        body: JSON.stringify({
-          model: activeSummaryModel,
-          session_id: getOrCreateCharacterJournalSessionId(charId),
-          stream: false,
-          temperature: 0.4,
-          max_tokens: JOURNAL_MAX_TOKENS,
-          messages: [
-            { role: 'system', content: journalSystemContent },
-            { role: 'user', content: userPromptContent },
-          ],
-        }),
+      const requestConfig = buildJournalOpenRouterRequestConfig({
+        apiKey,
+        model: activeSummaryModel,
+        sessionId: journalSessionId,
+        systemInstruction: journalSystemInstruction,
+        userPrompt: userPromptContent,
+        promptCachingEnabled,
+        maxTokens: JOURNAL_MAX_TOKENS,
+        temperature: 0.4,
       });
+
+      const response = await fetch(requestConfig.url, requestConfig.init);
 
       if (!response.ok) {
         const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
@@ -1682,10 +1781,19 @@ export default function App() {
       const data = (await response.json()) as OpenRouterChatCompletionResponse;
       const choice = data.choices?.[0];
       const messageObj = choice?.message;
-      const updatedNarrative =
+      const rawUpdatedNarrative =
         typeof messageObj?.content === 'string' ? messageObj.content.trim() : '';
 
-      if (!updatedNarrative) {
+      if (forceFull) {
+        console.debug('[Journal Rebuild Trace] (a) raw OpenRouter response:', {
+          model: activeSummaryModel,
+          finishReason: choice?.finish_reason ?? null,
+          length: rawUpdatedNarrative.length,
+          tail: rawUpdatedNarrative.slice(-40),
+        });
+      }
+
+      if (!rawUpdatedNarrative) {
         const reasonHint =
           choice?.finish_reason === 'length'
             ? ' The model hit its token limit during reasoning before writing final output.'
@@ -1695,10 +1803,44 @@ export default function App() {
         );
       }
 
+      const updatedNarrative = await finalizeJournalText(rawUpdatedNarrative, {
+        maxLength: FIELD_LIMITS.storyJournal,
+        apiKey,
+        model: activeSummaryModel,
+        sessionId: journalSessionId,
+        promptCachingEnabled,
+        charName: char.name,
+        personaName: charPersona.name,
+        requireCompleteSentence: true,
+        truncatedByTokenLimit: choice?.finish_reason === 'length',
+      });
+
+      if (forceFull) {
+        console.debug('[Journal Rebuild Trace] (b) after finalizeJournalText():', {
+          length: updatedNarrative.length,
+          tail: updatedNarrative.slice(-40),
+        });
+      }
+
+      if (!updatedNarrative) {
+        throw new Error(
+          `No usable journal text returned by ${activeSummaryModel}. Try selecting a different Summary Model in Settings or Models.`
+        );
+      }
+
       const highestMsgId = targetMessages.reduce(
         (max, m) => Math.max(max, m.id ?? 0),
         lastSummarizedId
       );
+
+      if (forceFull) {
+        console.debug('[Journal Rebuild Trace] (c) before Dexie save & state update:', {
+          charId,
+          highestMsgId,
+          length: updatedNarrative.length,
+          tail: updatedNarrative.slice(-40),
+        });
+      }
 
       await db.characters.update(charId, {
         journal: updatedNarrative,
@@ -1712,11 +1854,11 @@ export default function App() {
         setIsEditingJournal(false);
       }
       if (!silent) {
-        setJournalStatus(`Story journal updated using ${activeSummaryModel}.`);
+        setJournalStatus(`Journal updated using ${activeSummaryModel}.`);
       }
     } catch (err: any) {
       if (!silent) {
-        setJournalStatus(err?.message || 'Could not update story journal.');
+        setJournalStatus(err?.message || 'Could not update journal.');
       } else {
         console.warn('Background auto-journal update failed:', err);
       }
@@ -1728,7 +1870,7 @@ export default function App() {
 
   const openJournalModal = () => {
     if (!activeChar) return;
-    setJournalDraft(activeChar.journal || activeChar.history || '');
+    setJournalDraft(getEffectiveStoryJournal(activeChar));
     setIsEditingJournal(false);
     setJournalStatus('');
     setIsJournalModalOpen(true);
@@ -1737,7 +1879,7 @@ export default function App() {
 
   const handleSaveManualJournal = async () => {
     if (!activeChar || activeChar.id === undefined) return;
-    const cleaned = journalDraft.trim().slice(0, FIELD_LIMITS.storyJournal);
+    const cleaned = await finalizeJournalText(journalDraft);
     const latestMsgId = messages.reduce((max, m) => Math.max(max, m.id ?? 0), 0);
     await db.characters.update(activeChar.id, {
       journal: cleaned,
@@ -2495,10 +2637,7 @@ export default function App() {
       activeChar as unknown as Record<string, unknown>
     );
     const charHistory = typeof activeChar.history === 'string' ? activeChar.history : '';
-    const charJournal =
-      typeof activeChar.journal === 'string' && activeChar.journal.trim()
-        ? activeChar.journal
-        : charHistory;
+    const charJournal = await finalizeJournalText(getEffectiveStoryJournal(activeChar));
     const resolvedPersonaId =
       activeChar.personaId !== undefined && personas.some((p) => p.id === activeChar.personaId)
         ? activeChar.personaId
@@ -2618,7 +2757,7 @@ export default function App() {
       memories: cleanMemories,
       chatStyle: resolveChatStyle(source.chatStyle),
       ...(resolvedPersonaId !== undefined ? { personaId: resolvedPersonaId } : {}),
-      journal: cleanHistory,
+      journal: '',
       journalLastMessageId: 0,
       createdAt: Date.now(),
     })) as number;
@@ -3190,7 +3329,7 @@ export default function App() {
         settingPresetId: resolvedSettingPresetId,
         history: cleanHistory,
         memories: cleanMemories,
-        journal: cleanHistory,
+        journal: '',
         journalLastMessageId: 0,
         greeting: cleanGreeting,
         chatStyle: editChatStyle,
@@ -3216,11 +3355,10 @@ export default function App() {
     }
 
     const existingChar = characters.find((c) => c.id === editingCharId);
-    const prevHistory = (existingChar?.history || '').trim();
-    const prevJournal = (existingChar?.journal || '').trim();
-
-    const shouldSyncJournalWithHistory =
-      !prevJournal || prevJournal === prevHistory;
+    const shouldClearLegacySeededJournal =
+      Boolean(existingChar) &&
+      !hasRealStoryJournal(existingChar) &&
+      Boolean((existingChar?.journal || '').trim());
 
     await db.characters.update(editingCharId, {
       name: cleanName,
@@ -3231,7 +3369,7 @@ export default function App() {
       settingPresetId: resolvedSettingPresetId,
       history: cleanHistory,
       memories: cleanMemories,
-      ...(shouldSyncJournalWithHistory ? { journal: cleanHistory } : {}),
+      ...(shouldClearLegacySeededJournal ? { journal: '' } : {}),
       greeting: cleanGreeting,
       chatStyle: editChatStyle,
       personaId: resolvedPersonaId,
@@ -3286,10 +3424,10 @@ export default function App() {
     setFailedTurn((prev) => (prev?.characterId === charId ? null : prev));
     await db.messages.where('characterId').equals(charId).delete();
 
-    const restoredHistory = editHistory.trim();
+    const restoredHistory = editHistory.trim().slice(0, FIELD_LIMITS.characterHistory);
     await db.characters.update(charId, {
       history: restoredHistory,
-      journal: restoredHistory,
+      journal: '',
       journalLastMessageId: 0,
       journalUpdatedAt: undefined,
     });
@@ -3307,7 +3445,7 @@ export default function App() {
     const updatedChars = await db.characters.orderBy('createdAt').toArray();
     setCharacters(updatedChars);
     if (activeCharId === charId) {
-      setJournalDraft(restoredHistory);
+      setJournalDraft('');
       const refreshed = await db.messages
         .where('characterId')
         .equals(charId)
@@ -3325,7 +3463,7 @@ export default function App() {
 
     setConfirmDialog({
       title: 'Reset Chat & Journal',
-      message: `Reset conversation and Story Journal with ${targetChar.name} back to their opening scene and initial history?`,
+      message: `Reset conversation and journal with ${targetChar.name} back to their opening scene?`,
       confirmLabel: 'Reset',
       onConfirm: () => performResetChat(charId, targetChar),
     });
@@ -3366,6 +3504,27 @@ export default function App() {
       confirmLabel: 'Delete',
       onConfirm: () => performDeleteCharacter(charId),
     });
+  };
+
+  // --- Toast Notification Helpers ---
+
+  const dismissToast = () => {
+    if (toastTimeoutRef.current !== null) {
+      window.clearTimeout(toastTimeoutRef.current);
+      toastTimeoutRef.current = null;
+    }
+    setToastMessage(null);
+  };
+
+  const showToast = (message: string, durationMs = 3500) => {
+    if (toastTimeoutRef.current !== null) {
+      window.clearTimeout(toastTimeoutRef.current);
+    }
+    setToastMessage(message);
+    toastTimeoutRef.current = window.setTimeout(() => {
+      toastTimeoutRef.current = null;
+      setToastMessage(null);
+    }, durationMs);
   };
 
   // --- Export & Import Helpers ---
@@ -3513,7 +3672,7 @@ export default function App() {
         return {
           ...c,
           memories: cleanMemories,
-          journal: typeof c.history === 'string' ? c.history : '',
+          journal: '',
           journalLastMessageId: 0,
           journalUpdatedAt: undefined,
         };
@@ -3560,12 +3719,12 @@ export default function App() {
     }
 
     try {
-      const charMessages = await db.messages
-        .where('characterId')
-        .equals(activeChar.id)
-        .sortBy('timestamp');
+      const charMessages = (
+        await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
+      ).filter((m) => !m.isHistory);
       const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
-      const journalText = (activeChar.journal || activeChar.history || '').trim();
+      const historyText = getClampedCharacterHistory(activeChar.history);
+      const journalText = getEffectiveStoryJournal(activeChar);
       const exportedDate = new Date().toLocaleString();
 
       const lines: string[] = [
@@ -3584,9 +3743,12 @@ export default function App() {
 
       lines.push('', '--- TRANSCRIPT ---', '');
 
-      if (charMessages.length === 0) {
+      if (!historyText && charMessages.length === 0) {
         lines.push('(No messages yet.)');
       } else {
+        if (historyText) {
+          lines.push(`[HISTORY]:`, historyText, '');
+        }
         for (const msg of charMessages) {
           if (msg.role === 'user') {
             lines.push(`${activeChatPersona.name}:`);
@@ -3630,12 +3792,12 @@ export default function App() {
     }
 
     try {
-      const charMessages = await db.messages
-        .where('characterId')
-        .equals(activeChar.id)
-        .sortBy('timestamp');
+      const charMessages = (
+        await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
+      ).filter((m) => !m.isHistory);
       const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
-      const journalText = (activeChar.journal || activeChar.history || '').trim();
+      const historyText = getClampedCharacterHistory(activeChar.history);
+      const journalText = getEffectiveStoryJournal(activeChar);
       const exportedDate = new Date().toLocaleString();
 
       const lines: string[] = [
@@ -3654,9 +3816,12 @@ export default function App() {
 
       lines.push('', '## Transcript', '');
 
-      if (charMessages.length === 0) {
+      if (!historyText && charMessages.length === 0) {
         lines.push('_No messages yet._');
       } else {
+        if (historyText) {
+          lines.push(`### History`, '', historyText, '');
+        }
         for (const msg of charMessages) {
           const content = msg.content.trim();
           const quotedLines = content
@@ -3889,7 +4054,8 @@ export default function App() {
             const cleanSlug = rawModel.slug.trim();
             if (
               !existingSlugs.has(cleanSlug) &&
-              !FREE_MODELS.some((fm) => fm.id === cleanSlug)
+              !FREE_MODELS.some((fm) => fm.id === cleanSlug) &&
+              migrateRemovedModelId(cleanSlug) === cleanSlug
             ) {
               await db.customModels.add({
                 slug: cleanSlug,
@@ -3925,7 +4091,8 @@ export default function App() {
         for (const id of CHAT_STYLE_IDS) {
           const entry = data.styleConfigs[id];
           if (entry && typeof entry === 'object') {
-            const importedSlug = typeof entry.model === 'string' ? entry.model.trim() : '';
+            const rawImportedSlug = typeof entry.model === 'string' ? entry.model.trim() : '';
+            const importedSlug = rawImportedSlug ? migrateRemovedModelId(rawImportedSlug) : '';
             if (importedSlug) {
               await ensureModelAvailable(importedSlug);
             }
@@ -3944,7 +4111,8 @@ export default function App() {
             : typeof data.globalSystemPrompt === 'string'
               ? data.globalSystemPrompt
               : null;
-        const legacyModel = data.model ? String(data.model).trim() : '';
+        const rawLegacyModel = data.model ? String(data.model).trim() : '';
+        const legacyModel = rawLegacyModel ? migrateRemovedModelId(rawLegacyModel) : '';
         if (legacyModel) {
           await ensureModelAvailable(legacyModel);
         }
@@ -3963,7 +4131,10 @@ export default function App() {
       }
 
       if (data.summaryModel) {
-        const importedSummaryModel = String(data.summaryModel).trim();
+        const rawImportedSummaryModel = String(data.summaryModel).trim();
+        const importedSummaryModel = rawImportedSummaryModel
+          ? migrateRemovedModelId(rawImportedSummaryModel)
+          : '';
         await ensureModelAvailable(importedSummaryModel);
         if (importedSummaryModel) setSummaryModel(importedSummaryModel);
       }
@@ -3980,10 +4151,16 @@ export default function App() {
         const oldId = rawChar.id;
         const { id: _ignored, ...charWithoutId } = rawChar;
         const charHistory = typeof charWithoutId.history === 'string' ? charWithoutId.history : '';
-        const charJournal =
-          typeof charWithoutId.journal === 'string' && charWithoutId.journal.trim()
-            ? charWithoutId.journal
-            : charHistory;
+        const charJournal = hasRealStoryJournal({
+          journal: typeof charWithoutId.journal === 'string' ? charWithoutId.journal : '',
+          history: charHistory,
+          journalLastMessageId:
+            typeof charWithoutId.journalLastMessageId === 'number'
+              ? charWithoutId.journalLastMessageId
+              : 0,
+        })
+          ? await finalizeJournalText(charWithoutId.journal as string)
+          : '';
         const resolvedImportedSetting = resolveCharacterSetting(
           {
             settingPresetId:
@@ -4116,10 +4293,13 @@ export default function App() {
         setIsPersonaOnboardingRequired(false);
       }
 
-      setExportImportFeedback({
-        kind: 'success',
-        message: `Full backup restored (${refreshedChars.length} character${refreshedChars.length === 1 ? '' : 's'}, ${preview.messages.length} message${preview.messages.length === 1 ? '' : 's'}).`,
-      });
+      setParsedImport(null);
+      setSelectedImportCharIndexes([]);
+      setExportImportFeedback(null);
+      setIsExportImportModalOpen(false);
+      showToast(
+        `Backup restored (${refreshedChars.length} character${refreshedChars.length === 1 ? '' : 's'}, ${preview.messages.length} message${preview.messages.length === 1 ? '' : 's'}).`
+      );
     } catch (err: any) {
       setExportImportFeedback({
         kind: 'error',
@@ -4269,11 +4449,18 @@ export default function App() {
         const charHistory = typeof charWithoutId.history === 'string' ? charWithoutId.history : '';
         const charGreeting =
           typeof charWithoutId.greeting === 'string' ? charWithoutId.greeting : '';
-        const charJournal = includeChats
-          ? typeof charWithoutId.journal === 'string' && charWithoutId.journal.trim()
-            ? charWithoutId.journal
-            : charHistory
-          : charHistory;
+        const charJournal =
+          includeChats &&
+          hasRealStoryJournal({
+            journal: typeof charWithoutId.journal === 'string' ? charWithoutId.journal : '',
+            history: charHistory,
+            journalLastMessageId:
+              typeof charWithoutId.journalLastMessageId === 'number'
+                ? charWithoutId.journalLastMessageId
+                : 0,
+          })
+            ? await finalizeJournalText(charWithoutId.journal as string)
+            : '';
 
         const resolvedImportedSetting = resolveCharacterSetting(
           {
@@ -4390,12 +4577,24 @@ export default function App() {
         setIsPersonaOnboardingRequired(false);
       }
 
-      setExportImportFeedback({
-        kind: 'success',
-        message: includeChats
-          ? `Imported ${selectedChars.length} character${selectedChars.length === 1 ? '' : 's'} with ${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}.`
-          : `Imported ${selectedChars.length} available character${selectedChars.length === 1 ? '' : 's'} ready for a fresh chat.`,
-      });
+      const singleCharName =
+        selectedChars.length === 1 && typeof selectedChars[0]?.name === 'string'
+          ? selectedChars[0].name.trim()
+          : '';
+      const importSuccessMessage =
+        selectedChars.length === 1
+          ? singleCharName
+            ? `Imported "${singleCharName}" (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}` : 'ready for a fresh chat'}).`
+            : `Character imported (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}` : 'ready for a fresh chat'}).`
+          : includeChats
+            ? `Imported ${selectedChars.length} characters with ${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}.`
+            : `Imported ${selectedChars.length} characters ready for fresh chats.`;
+
+      setParsedImport(null);
+      setSelectedImportCharIndexes([]);
+      setExportImportFeedback(null);
+      setIsExportImportModalOpen(false);
+      showToast(importSuccessMessage);
     } catch (err: any) {
       setExportImportFeedback({
         kind: 'error',
@@ -4424,7 +4623,20 @@ export default function App() {
 
   const activeWindowCount =
     contextWindowSize === 0 ? messages.length : Math.min(messages.length, contextWindowSize);
-  const currentEffectiveJournal = (activeChar?.journal || activeChar?.history || '').trim();
+  const activeCharHistory = getClampedCharacterHistory(activeChar?.history);
+  const currentEffectiveJournal = getEffectiveStoryJournal(activeChar);
+
+  useEffect(() => {
+    if (!isJournalModalOpen || !activeChar) return;
+    console.debug('[Journal Rebuild Trace] (d) Journal modal render:', {
+      charId: activeChar.id,
+      isEditingJournal,
+      effectiveLength: currentEffectiveJournal.length,
+      effectiveTail: currentEffectiveJournal.slice(-40),
+      draftLength: journalDraft.length,
+      draftTail: journalDraft.slice(-40),
+    });
+  }, [isJournalModalOpen, activeChar, currentEffectiveJournal, isEditingJournal, journalDraft]);
 
   return (
     <div className="flex flex-col h-dvh bg-dc-bg text-dc-ink font-sans overflow-hidden selection:bg-dc-crimson selection:text-dc-gold">
@@ -4486,8 +4698,8 @@ export default function App() {
             type="button"
             onClick={openJournalModal}
             disabled={!activeChar}
-            aria-label="Open Story Journal"
-            title="Open Story Journal"
+            aria-label="Open Journal"
+            title="Open Journal"
             className="relative flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-dc-bg hover:bg-dc-burgundy/40 disabled:opacity-40 text-dc-gold rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 text-xs font-medium transition-colors"
           >
             <svg
@@ -4553,7 +4765,7 @@ export default function App() {
                     onClick={openJournalModal}
                     className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
-                    <span>Story Journal</span>
+                    <span>Journal</span>
                     <span className="text-xs text-dc-gold/80">
                       {currentEffectiveJournal ? 'Active' : 'Empty'}
                     </span>
@@ -4650,13 +4862,39 @@ export default function App() {
           onScroll={handleTranscriptScroll}
           className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-dc-bg"
         >
+          {activeCharHistory && (
+            <div className="flex justify-center">
+              <div
+                className={`dc-bubble-history ${
+                  highlightFirstMessage ? 'dc-bubble-highlight' : ''
+                }`}
+              >
+                <div className="mb-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold/85">
+                  Character History
+                </div>
+                <div className="dc-prose text-dc-ink/90 space-y-3">
+                  {activeCharHistory
+                    .split(/\r?\n[ \t]*\r?\n+/)
+                    .map((p) => p.replace(/^\n+|\n+$/g, ''))
+                    .filter((p) => p.length > 0)
+                    .map((para, pIdx) => (
+                      <p key={pIdx} className="whitespace-pre-wrap break-words">
+                        {para}
+                      </p>
+                    ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {messages.map((msg, idx) => {
+            if (msg.isHistory) return null;
             const isThought = msg.type === 'thought';
             const isEvent = msg.type === 'event';
             const isUser = msg.role === 'user';
             const msgKey = msg.id !== undefined ? String(msg.id) : `idx-${idx}`;
             const isCopied = copiedMessageKey === msgKey;
-            const isFirstHighlighted = idx === 0 && highlightFirstMessage;
+            const isFirstHighlighted = !activeCharHistory && idx === 0 && highlightFirstMessage;
             const isLatestAssistantMessage =
               idx === messages.length - 1 &&
               msg.role === 'assistant' &&
@@ -5160,7 +5398,7 @@ export default function App() {
         </main>
 
         {/* Floating Jump to First / Last Message Controls */}
-        {messages.length > 4 && (
+        {messages.length + (activeCharHistory ? 1 : 0) > 4 && (
           <div className="pointer-events-none absolute right-2.5 sm:right-5 bottom-3 flex flex-col gap-1.5 z-10">
             <button
               type="button"
@@ -5479,11 +5717,7 @@ export default function App() {
                       ? (charMessageCounts[char.id] ??
                         (char.id === activeCharId ? messages.length : 0))
                       : 0;
-                  const hasEditedJournal =
-                    Boolean(
-                      char.journal &&
-                        char.journal.trim() !== (char.history || '').trim()
-                    ) || (char.journalLastMessageId ?? 0) > 0;
+                  const hasEditedJournal = hasRealStoryJournal(char);
                   const isActiveStory = msgCount > 1 || hasEditedJournal;
                   const turnCount = Math.max(1, msgCount - 1);
                   const statusLabel = isActiveStory
@@ -5564,13 +5798,13 @@ export default function App() {
         </div>
       )}
 
-      {/* Full-Screen Story Journal Modal */}
+      {/* Full-Screen Journal Modal */}
       {isJournalModalOpen && activeChar && (
         <div className="dc-modal-screen">
           <div className="dc-modal-header">
             <div className="min-w-0">
               <h2 className="font-semibold text-base text-dc-gold truncate">
-                Story Journal — {activeChar.name}
+                Journal — {activeChar.name}
               </h2>
               <p className="text-[11px] text-dc-ink/70 truncate">
                 Summary model: <span className="text-dc-gold">{summaryModel}</span> • Window:{' '}
@@ -5590,25 +5824,72 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
-            <div className="dc-card p-3.5 rounded-xl text-xs text-dc-ink/80 leading-relaxed space-y-1.5">
-              <p>
-                This narrative chronicle starts with{' '}
-                <span className="text-dc-gold font-medium">{activeChar.name}&apos;s History</span>{' '}
-                and captures key facts, promises, locations, and turning points as your story
-                unfolds. It is injected into every prompt so older messages do not need to be resent
-                in full.
-              </p>
-              <p className="text-[11px] text-dc-ink/60">
-                Using summary model:{' '}
-                <span className="font-mono text-dc-gold">
-                  {getModelDisplayName(summaryModel, customModels)}
-                </span>{' '}
-                (changeable in Models or Settings).
-              </p>
-            </div>
+          <div className="flex-1 overflow-y-auto p-4 pb-6 space-y-4 max-w-2xl w-full mx-auto">
+            {/* 1. Journal Display or Editor */}
+            {isEditingJournal ? (
+              <div className="space-y-3">
+                <div className="dc-card rounded-2xl border-dc-burgundy focus-within:border-dc-gold overflow-hidden">
+                  <textarea
+                    rows={14}
+                    maxLength={FIELD_LIMITS.storyJournal}
+                    value={journalDraft}
+                    onChange={(e) =>
+                      setJournalDraft(e.target.value.slice(0, FIELD_LIMITS.storyJournal))
+                    }
+                    placeholder="Write or refine the paragraphs of your story so far..."
+                    className="w-full px-3.5 pt-3 pb-2 bg-transparent text-base sm:text-sm text-dc-ink leading-relaxed focus:outline-none resize-y block"
+                  />
+                  <div className="flex justify-end px-3.5 pb-2.5">
+                    <FieldCharCounter
+                      length={journalDraft.length}
+                      max={FIELD_LIMITS.storyJournal}
+                    />
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSaveManualJournal}
+                    className="dc-btn-primary flex-1 py-3 text-sm"
+                  >
+                    Save Journal
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="dc-card p-5 min-h-[240px] flex flex-col justify-between gap-4">
+                {currentEffectiveJournal ? (
+                  <div className="space-y-4 text-sm text-dc-ink leading-relaxed">
+                    {currentEffectiveJournal
+                      .split(/\n\s*\n/)
+                      .map((para) => para.trim())
+                      .filter(Boolean)
+                      .map((paragraph, idx) => (
+                        <p key={idx} className="whitespace-pre-wrap">
+                          {paragraph}
+                        </p>
+                      ))}
+                  </div>
+                ) : (
+                  <div className="flex-1 flex flex-col items-center justify-center text-center px-4 py-6">
+                    <p className="text-sm text-dc-gold font-medium">No journal recorded yet</p>
+                    <p className="text-xs text-dc-ink/65 mt-1 max-w-sm">
+                      Key events from your chat—together with the character&apos;s{' '}
+                      <span className="text-dc-gold">History</span>—will summarize here automatically
+                      as your story unfolds, or you can edit it manually.
+                    </p>
+                  </div>
+                )}
+                <div className="flex justify-end pt-1">
+                  <FieldCharCounter
+                    length={currentEffectiveJournal.length}
+                    max={FIELD_LIMITS.storyJournal}
+                  />
+                </div>
+              </div>
+            )}
 
-            {/* Action Toolbar */}
+            {/* 2. Action Toolbar */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -5626,16 +5907,16 @@ export default function App() {
                 disabled={isUpdatingJournal || !apiKey.trim() || messages.length === 0}
                 onClick={() => {
                   setConfirmDialog({
-                    title: 'Rebuild Full Chronicle',
+                    title: 'Rebuild Full Journal',
                     message:
-                      'Rebuild the entire Story Journal from scratch using the character history and all messages in this chat?',
+                      'Rebuild the entire journal from scratch using the character history and all messages in this chat?',
                     confirmLabel: 'Rebuild',
                     onConfirm: () => generateOrUpdateJournal(activeChar, messages, { forceFull: true }),
                   });
                 }}
                 className="px-3.5 py-2 bg-dc-surface hover:bg-dc-burgundy/40 disabled:opacity-40 text-dc-gold border border-dc-gold/35 rounded-xl text-xs font-medium transition-colors"
               >
-                Rebuild Full Chronicle
+                Rebuild Full Journal
               </button>
 
               <button
@@ -5661,72 +5942,22 @@ export default function App() {
               </div>
             )}
 
-            {/* Narrative Display or Editor */}
-            {isEditingJournal ? (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-dc-gold">
-                    Story Journal Chronicle
-                  </label>
-                  <FieldCharCounter
-                    length={journalDraft.length}
-                    max={FIELD_LIMITS.storyJournal}
-                  />
-                </div>
-                <textarea
-                  rows={14}
-                  maxLength={FIELD_LIMITS.storyJournal}
-                  value={journalDraft}
-                  onChange={(e) =>
-                    setJournalDraft(e.target.value.slice(0, FIELD_LIMITS.storyJournal))
-                  }
-                  placeholder="Write or refine the narrative paragraphs of your story so far..."
-                  className="w-full px-3.5 py-3 bg-dc-surface border border-dc-burgundy focus:border-dc-gold rounded-2xl text-base sm:text-sm text-dc-ink leading-relaxed focus:outline-none"
-                />
-                <div className="flex gap-2 pb-6">
-                  <button
-                    type="button"
-                    onClick={handleSaveManualJournal}
-                    className="dc-btn-primary flex-1 py-3 text-sm"
-                  >
-                    Save Journal
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="dc-card p-5 min-h-[240px]">
-                <div className="flex items-center justify-between gap-2 mb-3 pb-2 border-b border-dc-burgundy/45">
-                  <span className="text-xs font-medium text-dc-gold/85">
-                    Story Journal Chronicle
-                  </span>
-                  <FieldCharCounter
-                    length={currentEffectiveJournal.length}
-                    max={FIELD_LIMITS.storyJournal}
-                  />
-                </div>
-                {currentEffectiveJournal ? (
-                  <div className="space-y-4 text-sm text-dc-ink leading-relaxed">
-                    {currentEffectiveJournal
-                      .split(/\n\s*\n/)
-                      .map((para) => para.trim())
-                      .filter(Boolean)
-                      .map((paragraph, idx) => (
-                        <p key={idx} className="whitespace-pre-wrap">
-                          {paragraph}
-                        </p>
-                      ))}
-                  </div>
-                ) : (
-                  <div className="h-48 flex flex-col items-center justify-center text-center px-4">
-                    <p className="text-sm text-dc-gold font-medium">No journal recorded yet</p>
-                    <p className="text-xs text-dc-ink/65 mt-1 max-w-sm">
-                      Add backstory in the character&apos;s <span className="text-dc-gold">History</span>{' '}
-                      field, or let key events summarize here automatically as your story unfolds.
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
+            {/* 3. Explanation / Info Card */}
+            <div className="dc-card p-3.5 rounded-xl text-xs text-dc-ink/80 leading-relaxed space-y-1.5">
+              <p>
+                This journal captures key facts, promises, locations, and turning points
+                (incorporating <span className="text-dc-gold font-medium">{activeChar.name}&apos;s History</span>{' '}
+                once summarization begins). It is injected into every prompt so older messages do not
+                need to be resent in full.
+              </p>
+              <p className="text-[11px] text-dc-ink/60">
+                Using summary model:{' '}
+                <span className="font-mono text-dc-gold">
+                  {getModelDisplayName(summaryModel, customModels)}
+                </span>{' '}
+                (changeable in Models or Settings).
+              </p>
+            </div>
           </div>
         </div>
       )}
@@ -5803,7 +6034,7 @@ export default function App() {
                   max={FIELD_LIMITS.characterAppearance}
                 />
               </div>
-              <textarea
+              <AutoResizeTextarea
                 rows={3}
                 maxLength={FIELD_LIMITS.characterAppearance}
                 value={editAppearance}
@@ -5824,7 +6055,7 @@ export default function App() {
                   max={FIELD_LIMITS.characterPersonality}
                 />
               </div>
-              <textarea
+              <AutoResizeTextarea
                 rows={3}
                 maxLength={FIELD_LIMITS.characterPersonality}
                 value={editPersonality}
@@ -5838,11 +6069,11 @@ export default function App() {
 
             {/* 5. History */}
             <div>
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <label className="block text-xs font-medium text-dc-gold">History</label>
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[11px] text-dc-ink/55 truncate">
-                    Seeds the first entry of the Story Journal
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-1">
+                <label className="block text-xs font-medium text-dc-gold shrink-0">History</label>
+                <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5 min-w-0 ml-auto">
+                  <span className="text-[11px] text-dc-ink/55 leading-tight">
+                    Shown first in chat before the opening scene
                   </span>
                   <FieldCharCounter
                     length={editHistory.length}
@@ -5850,7 +6081,7 @@ export default function App() {
                   />
                 </div>
               </div>
-              <textarea
+              <AutoResizeTextarea
                 rows={3}
                 maxLength={FIELD_LIMITS.characterHistory}
                 value={editHistory}
@@ -5903,13 +6134,13 @@ export default function App() {
 
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-dc-ink/55">Setting description</span>
+                  <span className="text-[11px] text-dc-ink/55 leading-tight">Setting description</span>
                   <FieldCharCounter
                     length={editSetting.length}
                     max={FIELD_LIMITS.settingDescription}
                   />
                 </div>
-                <textarea
+                <AutoResizeTextarea
                   rows={3}
                   maxLength={FIELD_LIMITS.settingDescription}
                   value={editSetting}
@@ -6007,7 +6238,7 @@ export default function App() {
                         max={FIELD_LIMITS.settingDescription}
                       />
                     </div>
-                    <textarea
+                    <AutoResizeTextarea
                       rows={3}
                       maxLength={FIELD_LIMITS.settingDescription}
                       value={newPresetDescription}
@@ -6049,12 +6280,12 @@ export default function App() {
 
             {/* 7. Opening Scene */}
             <div>
-              <div className="flex items-center justify-between mb-1 gap-2">
-                <label className="block text-xs font-medium text-dc-gold">
+              <div className="flex flex-wrap items-baseline justify-between mb-1 gap-x-2 gap-y-0.5">
+                <label className="block text-xs font-medium text-dc-gold shrink-0">
                   Opening Scene
                 </label>
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[11px] text-dc-ink/55 truncate">
+                <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5 min-w-0 ml-auto">
+                  <span className="text-[11px] text-dc-ink/55 leading-tight">
                     Message #1 on start or reset
                   </span>
                   <FieldCharCounter
@@ -6063,7 +6294,7 @@ export default function App() {
                   />
                 </div>
               </div>
-              <textarea
+              <AutoResizeTextarea
                 rows={4}
                 maxLength={FIELD_LIMITS.characterGreeting}
                 value={editGreeting}
@@ -6547,7 +6778,7 @@ export default function App() {
               <div>
                 <h3 className="text-sm font-semibold text-dc-gold">Journal Summary Model</h3>
                 <p className="text-xs text-dc-ink/75 mt-1">
-                  Choose which model builds and updates the Story Journal. Use a fast free model
+                  Choose which model builds and updates the Journal. Use a fast free model
                   here while keeping your uncensored or paid model for main chat turns.
                 </p>
               </div>
@@ -6582,7 +6813,7 @@ export default function App() {
                   Context Window (Payload Control)
                 </h3>
                 <p className="text-xs text-dc-ink/75 mt-1">
-                  Send only the Story Journal plus the most recent messages on each turn to keep
+                  Send only the Journal plus the most recent messages on each turn to keep
                   API payloads fast and lightweight.
                 </p>
               </div>
@@ -6602,9 +6833,9 @@ export default function App() {
             {/* Auto-Journal Toggle Card */}
             <div className="dc-card p-4 flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-dc-gold">Auto-Update Story Journal</h3>
+                <h3 className="text-sm font-semibold text-dc-gold">Auto-Update Journal</h3>
                 <p className="text-xs text-dc-ink/75 mt-1">
-                  Automatically fold older messages into the character&apos;s Story Journal every{' '}
+                  Automatically fold older messages into the character&apos;s journal every{' '}
                   {JOURNAL_BATCH_THRESHOLD} turns outside the active window.
                 </p>
               </div>
@@ -6797,7 +7028,7 @@ export default function App() {
                 onClick={() => {
                   const restoreSettingsOnlyDefaults = async (): Promise<SettingPreset[]> => {
                     setStyleConfigs(buildDefaultStyleConfigs(FREE_MODELS[0].id));
-                    setSummaryModel(FREE_MODELS[1].id);
+                    setSummaryModel(FREE_MODELS[0].id);
                     setContextWindowSize(12);
                     setAutoJournalEnabled(true);
                     setSuggestionsEnabled(true);
@@ -7325,7 +7556,7 @@ export default function App() {
                       <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                         Exports everything needed to resume on another machine: all{' '}
                         {characters.length} character{characters.length === 1 ? '' : 's'}, chat
-                        histories, Story Journals, personas, custom world presets, custom models,
+                        histories, journals, personas, custom world presets, custom models,
                         prompt caching &amp; style settings.
                       </p>
                     </div>
@@ -7347,7 +7578,7 @@ export default function App() {
                     </h3>
                     <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                       Pick specific characters to share or archive, either with their full chat
-                      history &amp; Story Journal or as clean character setups ready for a fresh
+                      history &amp; journal or as clean character setups ready for a fresh
                       start.
                     </p>
                   </div>
@@ -7367,7 +7598,7 @@ export default function App() {
                         Characters + Chats &amp; Journal
                       </div>
                       <div className="text-[11px] text-dc-ink/65 mt-0.5">
-                        Includes messages, Story Journal, linked personas &amp; custom presets
+                        Includes messages, Journal, linked personas &amp; custom presets
                       </div>
                     </button>
 
@@ -7488,7 +7719,7 @@ export default function App() {
                     </h3>
                     <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                       {activeChar
-                        ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) and Story Journal in a readable format.`
+                        ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) and journal in a readable format.`
                         : 'Select an active character to export their chat transcript.'}
                     </p>
                   </div>
@@ -7631,7 +7862,7 @@ export default function App() {
                               Import Full Backup (Replaces Current Library)
                             </div>
                             <div className="text-[11px] text-dc-ink/65 mt-0.5">
-                              Restores all characters, chats, Story Journals, personas, models,
+                              Restores all characters, chats, journals, personas, models,
                               world presets, and settings. Requires confirmation.
                             </div>
                           </button>
@@ -7651,7 +7882,7 @@ export default function App() {
                               Import Chosen Characters with Chats
                             </div>
                             <div className="text-[11px] text-dc-ink/65 mt-0.5">
-                              Adds selected characters, their messages, and Story Journals to your
+                              Adds selected characters, their messages, and journals to your
                               existing library without deleting current characters.
                             </div>
                           </button>
@@ -7714,13 +7945,16 @@ export default function App() {
                                 typeof rawChar?.name === 'string' && rawChar.name.trim()
                                   ? rawChar.name.trim()
                                   : `Character ${idx + 1}`;
-                              const hasJournal =
-                                typeof rawChar?.journal === 'string' &&
-                                rawChar.journal.trim().length > 0 &&
-                                rawChar.journal.trim() !==
-                                  (typeof rawChar?.history === 'string'
-                                    ? rawChar.history.trim()
-                                    : '');
+                              const hasJournal = hasRealStoryJournal({
+                                journal:
+                                  typeof rawChar?.journal === 'string' ? rawChar.journal : '',
+                                history:
+                                  typeof rawChar?.history === 'string' ? rawChar.history : '',
+                                journalLastMessageId:
+                                  typeof rawChar?.journalLastMessageId === 'number'
+                                    ? rawChar.journalLastMessageId
+                                    : 0,
+                              });
 
                               return (
                                 <label
@@ -7750,7 +7984,7 @@ export default function App() {
                                       </div>
                                       <div className="text-[10px] text-dc-ink/55">
                                         {importMode === 'characters-with-chats'
-                                          ? `${msgCount} message${msgCount === 1 ? '' : 's'}${hasJournal ? ' • Has Story Journal' : ''}`
+                                          ? `${msgCount} message${msgCount === 1 ? '' : 's'}${hasJournal ? ' • Has Journal' : ''}`
                                           : rawChar?.greeting?.trim()
                                             ? 'Starts fresh with opening greeting'
                                             : 'Starts fresh (blank chat)'}
@@ -7849,6 +8083,25 @@ export default function App() {
                 {isConfirmBusy ? 'Working...' : confirmDialog.confirmLabel}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Non-Blocking Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-1.5rem)] max-w-md pointer-events-none"
+        >
+          <div className="dc-toast pointer-events-auto">
+            <span className="leading-relaxed">{toastMessage}</span>
+            <button
+              type="button"
+              onClick={dismissToast}
+              className="text-[11px] text-dc-ink/75 hover:text-dc-gold shrink-0 transition-colors"
+            >
+              Dismiss
+            </button>
           </div>
         </div>
       )}

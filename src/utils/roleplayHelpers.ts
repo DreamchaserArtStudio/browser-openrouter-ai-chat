@@ -6,13 +6,51 @@ import {
   FIELD_LIMITS,
   FREE_MODELS,
   type CharacterProfile,
+  type ChatApiContent,
   type ChatStyleId,
   type CustomModel,
+  type OpenRouterChatCompletionResponse,
   type SettingPreset,
   type StyleConfigs,
 } from '../types/chat';
 
 // --- Pure Normalization, Parsing & Formatting Helpers ---
+
+export function getClampedCharacterHistory(history?: string): string {
+  if (typeof history !== 'string') return '';
+  return history.trim().slice(0, FIELD_LIMITS.characterHistory).trim();
+}
+
+export function hasRealStoryJournal(
+  char:
+    | Pick<CharacterProfile, 'journal' | 'history' | 'journalLastMessageId'>
+    | null
+    | undefined
+): boolean {
+  if (!char) return false;
+  const cleanJournal = typeof char.journal === 'string' ? char.journal.trim() : '';
+  if (!cleanJournal) return false;
+  if ((char.journalLastMessageId ?? 0) > 0) return true;
+  const rawHistory = typeof char.history === 'string' ? char.history.trim() : '';
+  const clampedHistory = getClampedCharacterHistory(char.history);
+  return cleanJournal !== rawHistory && cleanJournal !== clampedHistory;
+}
+
+export function getEffectiveStoryJournal(
+  char:
+    | Pick<CharacterProfile, 'journal' | 'history' | 'journalLastMessageId'>
+    | null
+    | undefined
+): string {
+  return hasRealStoryJournal(char) ? (char!.journal || '').trim() : '';
+}
+
+export function formatCharacterHistoryForJournalTranscript(
+  charName: string,
+  historyText: string
+): string {
+  return `[Character History / Backstory — ${charName}]: ${historyText}`;
+}
 
 export function normalizeMemories(
   value: unknown,
@@ -121,22 +159,36 @@ export function resolveChatStyle(value?: unknown): ChatStyleId {
   return DEFAULT_CHAT_STYLE;
 }
 
-export function buildDefaultStyleConfigs(fallbackModel: string): StyleConfigs {
+const REMOVED_GEMMA_MODEL_IDS = new Set<string>([
+  'google/gemma-4-26b-a4b-it:free',
+  'google/gemma-4-31b-it:free',
+]);
+
+export function migrateRemovedModelId(modelId?: string | null): string {
+  const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!trimmed || REMOVED_GEMMA_MODEL_IDS.has(trimmed)) {
+    return FREE_MODELS[0].id;
+  }
+  return trimmed;
+}
+
+export function buildDefaultStyleConfigs(fallbackModel: string = FREE_MODELS[0].id): StyleConfigs {
+  const resolvedFallback = migrateRemovedModelId(fallbackModel);
   return {
     casual: {
-      model: fallbackModel,
+      model: resolvedFallback,
       prompt: CHAT_STYLE_PRESETS.casual.defaultPrompt,
     },
     romance: {
-      model: fallbackModel,
+      model: resolvedFallback,
       prompt: CHAT_STYLE_PRESETS.romance.defaultPrompt,
     },
     story: {
-      model: fallbackModel,
+      model: resolvedFallback,
       prompt: CHAT_STYLE_PRESETS.story.defaultPrompt,
     },
     dark: {
-      model: fallbackModel,
+      model: resolvedFallback,
       prompt: CHAT_STYLE_PRESETS.dark.defaultPrompt,
     },
   };
@@ -330,4 +382,396 @@ export function downloadFileContent(content: string, filename: string, mimeType:
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+// --- Centralized Journal Prompt Builders, Request Config & Length/Completeness Guard ---
+
+export const JOURNAL_TARGET_CHARS = 1800;
+export const JOURNAL_MAX_TOKENS = 550;
+
+export function buildJournalSystemInstruction(): string {
+  return `You are a concise story chronicler maintaining a compact canon memory log for an interactive two-character roleplay between a player persona and an AI character (whose names are given in the user prompt).
+
+Output & Length Rules:
+- Keep the total output strictly under ${JOURNAL_TARGET_CHARS} characters (max ${FIELD_LIMITS.storyJournal} characters; roughly 2 to 4 short, dense paragraphs or dense key facts).
+- Always finish with a complete ending sentence.
+- Write in third-person past tense using the player's and character's names consistently.
+- Output ONLY the journal content itself. No title, headers, meta-labels, character/word counts, or intro/outro sign-off.
+
+What to Preserve & Merge:
+- Keep core backstory facts from the existing journal/history, established relationship status, emotional turning points, promises, secrets revealed, injuries, locations, key items, and unresolved plot threads.
+- Fold new events chronologically into the existing journal, compressing older resolved details so the total length stays under ${JOURNAL_TARGET_CHARS} characters.
+
+What to Omit:
+- Cut small talk, moment-by-moment choreography, sensory filler, inner monologue nuances already reflected in actions, and verbatim dialogue quotes.`;
+}
+
+export function buildJournalUserPrompt(
+  charName: string,
+  personaName: string,
+  existingJournal: string,
+  formattedTranscript: string
+): string {
+  const normalizedJournal = existingJournal.trim();
+  const actorsHeader = `CHARACTER: ${charName}\nPLAYER PERSONA: ${personaName}`;
+  return normalizedJournal
+    ? `${actorsHeader}\n\nEXISTING JOURNAL (PRESERVE CORE CANON & COMPRESS):\n${normalizedJournal}\n\n---\nNEW EVENTS TO MERGE:\n${formattedTranscript}\n\nWrite the updated, compact Journal (strictly under ${JOURNAL_TARGET_CHARS} characters, ending on a complete sentence, with no preamble or sign-off):`
+    : `${actorsHeader}\n\nSTORY EVENTS TO SUMMARIZE:\n${formattedTranscript}\n\nWrite the compact Journal (strictly under ${JOURNAL_TARGET_CHARS} characters, ending on a complete sentence, with no preamble or sign-off):`;
+}
+
+export function buildJournalCondenseSystemInstruction(): string {
+  return `You are a concise story editor compressing a roleplay journal to fit strict length limits without losing canon continuity.
+
+Rules:
+- Compress the provided journal strictly under ${JOURNAL_TARGET_CHARS} characters (never exceed ${FIELD_LIMITS.storyJournal} characters).
+- Preserve all core canon facts, character names, relationship status, promises, locations, key items, and unresolved threads.
+- Write dense, cohesive prose or key facts in third-person past tense and end cleanly on a complete sentence.
+- Output ONLY the compressed journal text. No title, headers, character counts, preamble, or sign-off.`;
+}
+
+export function buildJournalCondenseUserPrompt(
+  oversizedJournal: string,
+  charName?: string,
+  personaName?: string
+): string {
+  const actorLine =
+    charName || personaName
+      ? `CHARACTER: ${charName || 'Character'}\nPLAYER PERSONA: ${personaName || 'Player'}\n\n`
+      : '';
+  return `${actorLine}Compress the following journal to strictly under ${JOURNAL_TARGET_CHARS} characters while keeping core canon facts and ending on a complete sentence:\n\n${oversizedJournal}`;
+}
+
+export interface JournalOpenRouterRequestConfig {
+  url: string;
+  init: RequestInit;
+}
+
+export function buildJournalOpenRouterRequestConfig(params: {
+  apiKey: string;
+  model: string;
+  sessionId: string;
+  systemInstruction: string;
+  userPrompt: string;
+  promptCachingEnabled: boolean;
+  maxTokens?: number;
+  temperature?: number;
+  signal?: AbortSignal;
+}): JournalOpenRouterRequestConfig {
+  const {
+    apiKey,
+    model,
+    sessionId,
+    systemInstruction,
+    userPrompt,
+    promptCachingEnabled,
+    maxTokens = JOURNAL_MAX_TOKENS,
+    temperature = 0.4,
+    signal,
+  } = params;
+
+  const systemContent: ChatApiContent = promptCachingEnabled
+    ? [
+        {
+          type: 'text',
+          text: systemInstruction,
+          cache_control: { type: 'ephemeral' },
+        },
+      ]
+    : systemInstruction;
+
+  return {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    init: {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : '',
+        'X-Title': 'Dark Chat',
+      },
+      ...(signal ? { signal } : {}),
+      body: JSON.stringify({
+        model,
+        session_id: sessionId,
+        stream: false,
+        temperature,
+        max_tokens: maxTokens,
+        messages: [
+          { role: 'system', content: systemContent },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    },
+  };
+}
+
+export function stripJournalMetaAffixes(rawText: string): string {
+  if (typeof rawText !== 'string') return '';
+  let text = rawText.trim();
+  if (!text) return '';
+
+  const fenceMatch = text.match(/^```(?:markdown|md|text)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+  if (fenceMatch) {
+    text = fenceMatch[1].trim();
+  }
+
+  for (let i = 0; i < 3; i += 1) {
+    const next = text
+      .replace(
+        /^(?:#{1,4}\s*|\*{2}|---+)?\s*(?:updated\s+)?(?:story\s+)?journal(?:\s+chronicle)?\s*(?:\*{2}|---+)?\s*:?\s*(?:\r?\n)+/i,
+        ''
+      )
+      .replace(
+        /^(?:here(?:'s| is)\s+(?:the\s+)?(?:updated|compressed|compact|new)?\s*(?:story\s+)?journal[^:\r\n]*:\s*(?:\r?\n)+)/i,
+        ''
+      )
+      .replace(/^(?:updated\s+)?(?:story\s+)?journal(?:\s+chronicle)?\s*:\s+/i, '')
+      .trim();
+    if (next === text) break;
+    text = next;
+  }
+
+  for (let i = 0; i < 2; i += 1) {
+    const next = text
+      .replace(
+        /(?:\r?\n)+\s*(?:\[|\()?\s*(?:word|character|char)\s*count\s*:?[^\]\r\n)]*(?:\]|\))?\s*$/i,
+        ''
+      )
+      .replace(
+        /(?:\r?\n)+\s*(?:\(\s*\d[\d,]*\s*(?:words?|chars?|characters?)\s*\)|\[\s*\d[\d,]*\s*(?:words?|chars?|characters?)\s*\])\s*$/i,
+        ''
+      )
+      .replace(/(?:\r?\n)+\s*---+\s*(?:end(?:\s+of\s+(?:story\s+)?journal)?\s*---*)?\s*$/i, '')
+      .trim();
+    if (next === text) break;
+    text = next;
+  }
+
+  return text;
+}
+
+export function endsWithCompleteSentence(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return false;
+  return /[.!?]["'”’)\]*_]*$/.test(trimmed);
+}
+
+function closeOrTrimUnmatchedDelimiters(text: string, maxLength: number): string {
+  let result = text.trimEnd();
+
+  const openParens = (result.match(/\(/g) || []).length;
+  const closeParens = (result.match(/\)/g) || []).length;
+  if (openParens > closeParens) {
+    const lastOpenIdx = result.lastIndexOf('(');
+    const beforeOpen = result.slice(0, lastOpenIdx).trimEnd();
+    if (beforeOpen && endsWithCompleteSentence(beforeOpen)) {
+      result = beforeOpen;
+    } else if (result.length + 1 <= maxLength) {
+      result = `${result})`;
+    }
+  }
+
+  const straightQuotes = (result.match(/"/g) || []).length;
+  if (straightQuotes % 2 === 1 && result.length + 1 <= maxLength) {
+    result = `${result}"`;
+  }
+
+  const openCurly = (result.match(/“/g) || []).length;
+  const closeCurly = (result.match(/”/g) || []).length;
+  if (openCurly > closeCurly && result.length + 1 <= maxLength) {
+    result = `${result}”`;
+  }
+
+  return result;
+}
+
+export function trimJournalToSentenceBoundary(
+  rawText: string,
+  maxLength: number = FIELD_LIMITS.storyJournal,
+  options: { requireCompleteSentence?: boolean; truncatedByTokenLimit?: boolean } = {}
+): string {
+  if (typeof rawText !== 'string' || !Number.isFinite(maxLength) || maxLength <= 0) {
+    return '';
+  }
+  const maxChars = Math.min(FIELD_LIMITS.storyJournal, Math.floor(maxLength));
+  const cleaned = stripJournalMetaAffixes(rawText);
+  if (!cleaned) return '';
+
+  const needsBoundaryTrim =
+    cleaned.length > maxChars ||
+    Boolean(options.truncatedByTokenLimit) ||
+    (Boolean(options.requireCompleteSentence) && !endsWithCompleteSentence(cleaned));
+
+  if (!needsBoundaryTrim) {
+    return cleaned;
+  }
+
+  // Slice to maxChars FIRST so all boundary searches stay strictly within the hard ceiling
+  const windowText = cleaned.slice(0, maxChars);
+  let lastSentenceEnd = -1;
+  const sentenceRegex = /[.!?]+["'”’)\]*_]*/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = sentenceRegex.exec(windowText)) !== null) {
+    const endIdx = match.index + match[0].length;
+    if (endIdx === cleaned.length || /\s/.test(cleaned[endIdx])) {
+      lastSentenceEnd = endIdx;
+    }
+  }
+
+  let boundedResult = '';
+
+  if (lastSentenceEnd > 0) {
+    const sliced = windowText.slice(0, lastSentenceEnd).trimEnd();
+    boundedResult = closeOrTrimUnmatchedDelimiters(sliced, maxChars);
+  } else {
+    // Fallback branch when no complete sentence boundary exists within windowText
+    console.warn('[Journal Trim Fallback] No complete sentence boundary found within limit.', {
+      rawLength: cleaned.length,
+      maxLength: maxChars,
+      tail: windowText.slice(-40),
+    });
+
+    const minClausePos = Math.floor(maxChars * 0.35);
+    const lastNewline = windowText.lastIndexOf('\n');
+    if (lastNewline >= minClausePos) {
+      boundedResult = windowText
+        .slice(0, lastNewline)
+        .replace(/[\s,;:\-—]+$/g, '')
+        .trimEnd();
+    } else {
+      let lastClauseEnd = -1;
+      const clauseRegex = /[;—:](?=\s|$)/g;
+      while ((match = clauseRegex.exec(windowText)) !== null) {
+        if (match.index >= minClausePos) {
+          lastClauseEnd = match.index;
+        }
+      }
+      if (lastClauseEnd > 0) {
+        boundedResult = windowText
+          .slice(0, lastClauseEnd)
+          .replace(/[\s,;:\-—]+$/g, '')
+          .trimEnd();
+      } else {
+        for (let i = windowText.length - 1; i > 0; i -= 1) {
+          if (/\s/.test(windowText[i])) {
+            boundedResult = windowText
+              .slice(0, i)
+              .replace(/[\s,;:\-—"'“(]+$/g, '')
+              .trimEnd();
+            break;
+          }
+        }
+        if (!boundedResult) {
+          boundedResult = windowText;
+        }
+      }
+    }
+  }
+
+  return boundedResult.length <= maxChars ? boundedResult : boundedResult.slice(0, maxChars).trimEnd();
+}
+
+export interface FinalizeJournalOptions {
+  maxLength?: number;
+  apiKey?: string;
+  model?: string;
+  sessionId?: string;
+  promptCachingEnabled?: boolean;
+  charName?: string;
+  personaName?: string;
+  requireCompleteSentence?: boolean;
+  truncatedByTokenLimit?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export async function finalizeJournalText(
+  rawText: string,
+  options: FinalizeJournalOptions = {}
+): Promise<string> {
+  if (
+    options.maxLength !== undefined &&
+    (!Number.isFinite(options.maxLength) || options.maxLength <= 0)
+  ) {
+    return '';
+  }
+  const maxChars = Math.min(
+    FIELD_LIMITS.storyJournal,
+    Math.floor(options.maxLength ?? FIELD_LIMITS.storyJournal)
+  );
+  const requireCompleteSentence = Boolean(options.requireCompleteSentence);
+  let truncatedByTokenLimit = Boolean(options.truncatedByTokenLimit);
+  let candidate = stripJournalMetaAffixes(rawText);
+  if (!candidate) return '';
+
+  if (
+    candidate.length <= maxChars &&
+    !truncatedByTokenLimit &&
+    (!requireCompleteSentence || endsWithCompleteSentence(candidate))
+  ) {
+    return candidate;
+  }
+
+  const cleanApiKey = options.apiKey?.trim() || '';
+  const cleanModel = options.model?.trim() || '';
+  const sessionId = options.sessionId?.trim() || '';
+
+  if (
+    candidate.length > maxChars &&
+    cleanApiKey &&
+    cleanModel &&
+    sessionId &&
+    !options.signal?.aborted
+  ) {
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? 20000;
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const requestConfig = buildJournalOpenRouterRequestConfig({
+        apiKey: cleanApiKey,
+        model: cleanModel,
+        sessionId,
+        systemInstruction: buildJournalCondenseSystemInstruction(),
+        userPrompt: buildJournalCondenseUserPrompt(
+          candidate,
+          options.charName,
+          options.personaName
+        ),
+        promptCachingEnabled: Boolean(options.promptCachingEnabled),
+        maxTokens: JOURNAL_MAX_TOKENS,
+        temperature: 0.3,
+        signal: controller.signal,
+      });
+
+      const response = await fetch(requestConfig.url, requestConfig.init);
+      if (response.ok) {
+        const data = (await response.json()) as OpenRouterChatCompletionResponse;
+        const choice = data.choices?.[0];
+        const rawCondensed =
+          typeof choice?.message?.content === 'string' ? choice.message.content : '';
+        const cleanedCondensed = stripJournalMetaAffixes(rawCondensed);
+        if (cleanedCondensed) {
+          candidate = cleanedCondensed;
+          truncatedByTokenLimit = choice?.finish_reason === 'length';
+        }
+      }
+    } catch {
+      // Fall back to deterministic sentence/whitespace trimming below
+    } finally {
+      window.clearTimeout(timeoutId);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const finalized = trimJournalToSentenceBoundary(candidate, maxChars, {
+    requireCompleteSentence,
+    truncatedByTokenLimit,
+  });
+
+  // Mathematical hard-ceiling invariant: never return > FIELD_LIMITS.storyJournal (2000)
+  return finalized.length <= maxChars ? finalized : finalized.slice(0, maxChars).trimEnd();
 }

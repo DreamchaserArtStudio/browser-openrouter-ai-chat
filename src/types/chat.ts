@@ -91,6 +91,7 @@ export interface ChatMessage {
   characterId: number;
   role: 'user' | 'assistant';
   type?: 'normal' | 'thought' | 'event';
+  isHistory?: boolean;
   content: string;
   model?: string;
   timestamp: number;
@@ -143,20 +144,12 @@ export interface ParsedImportPreview {
 
 export const FREE_MODELS = [
   {
-    id: 'openrouter/free',
-    name: 'OpenRouter Free Auto-Router (Free)',
-  },
-  {
-    id: 'google/gemma-4-26b-a4b-it:free',
-    name: 'Gemma 4 26B A4B IT (Free)',
-  },
-  {
-    id: 'google/gemma-4-31b-it:free',
-    name: 'Gemma 4 31B IT (Free)',
-  },
-  {
     id: 'nvidia/nemotron-3.5-super-vl:free',
     name: 'NVIDIA Nemotron 3.5 Super VL (Free)',
+  },
+  {
+    id: 'openrouter/free',
+    name: 'OpenRouter Free Auto-Router (Free)',
   },
 ];
 

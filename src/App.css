@@ -43,6 +43,10 @@
     @apply w-full px-3 py-2 bg-dc-bg border border-dc-burgundy focus:border-dc-gold rounded-xl text-base sm:text-sm text-dc-ink leading-relaxed focus:outline-none resize-y;
   }
 
+  .dc-textarea-autoresize {
+    @apply min-h-[4.5rem] overflow-hidden resize-none leading-relaxed;
+  }
+
   /* Buttons */
   .dc-btn-primary {
     @apply bg-dc-crimson hover:bg-dc-burgundy disabled:opacity-45 text-white border border-dc-gold/35 font-semibold rounded-xl transition-colors;
@@ -83,6 +87,10 @@
 
   .dc-bubble-event {
     @apply max-w-2xl w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-burgundy/45 via-dc-surface to-dc-surface border border-dc-gold/70 text-dc-ink shadow-lg transition-all duration-300;
+  }
+
+  .dc-bubble-history {
+    @apply max-w-2xl w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-surface/95 to-dc-bg border border-dc-gold/35 text-dc-ink/90 shadow-md transition-all duration-300;
   }
 
   .dc-bubble-highlight {
@@ -139,5 +147,10 @@
 
   .dc-counter-limit {
     @apply text-red-400 bg-dc-crimson/25 px-1 rounded font-semibold;
+  }
+
+  /* Notifications */
+  .dc-toast {
+    @apply w-full px-3.5 py-2.5 rounded-xl bg-dc-surface/95 border border-dc-gold/60 text-dc-gold shadow-2xl backdrop-blur-xs flex items-center justify-between gap-3 text-xs font-medium;
   }
 }
