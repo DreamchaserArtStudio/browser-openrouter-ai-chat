@@ -37,6 +37,8 @@ import {
   fetchDefaultSettingPresetsFromConfig,
   finalizeJournalText,
   formatCharacterHistoryForJournalTranscript,
+  formatStoryTranscriptMarkdown,
+  formatStoryTranscriptTxt,
   getAllSettingPresets,
   getClampedCharacterHistory,
   getEffectiveStoryJournal,
@@ -3723,56 +3725,21 @@ export default function App() {
         await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
       ).filter((m) => !m.isHistory);
       const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
-      const historyText = getClampedCharacterHistory(activeChar.history);
-      const journalText = getEffectiveStoryJournal(activeChar);
-      const exportedDate = new Date().toLocaleString();
-
-      const lines: string[] = [
-        `${activeChar.name} — Chat Transcript`,
-        `==================================================`,
-        `Character: ${activeChar.name} (${activeChar.gender})`,
-        `Player Persona: ${activeChatPersona.name} (${activeChatPersona.gender})`,
-        `Chat Style: ${MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label}`,
-        `World Setting: ${resolvedSetting.name} — ${resolvedSetting.description}`,
-        `Exported: ${exportedDate}`,
-      ];
-
-      if (journalText) {
-        lines.push('', '--- STORY JOURNAL ---', journalText);
-      }
-
-      lines.push('', '--- TRANSCRIPT ---', '');
-
-      if (!historyText && charMessages.length === 0) {
-        lines.push('(No messages yet.)');
-      } else {
-        if (historyText) {
-          lines.push(`[HISTORY]:`, historyText, '');
-        }
-        for (const msg of charMessages) {
-          if (msg.role === 'user') {
-            lines.push(`${activeChatPersona.name}:`);
-          } else if (msg.type === 'thought') {
-            lines.push(`[INNER THOUGHTS — ${activeChar.name}]:`);
-          } else if (msg.type === 'event') {
-            lines.push(`[EVENT]:`);
-          } else {
-            lines.push(`${activeChar.name}:`);
-          }
-          lines.push(msg.content.trim(), '');
-        }
-      }
+      const output = formatStoryTranscriptTxt({
+        character: activeChar,
+        persona: activeChatPersona,
+        chatStyleLabel: MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label,
+        settingName: resolvedSetting.name,
+        settingDescription: resolvedSetting.description,
+        messages: charMessages,
+      });
 
       const safeName = sanitizeExportFilename(activeChar.name);
       const dateStamp = new Date().toISOString().slice(0, 10);
-      downloadFileContent(
-        lines.join('\n'),
-        `${safeName}-chat-${dateStamp}.txt`,
-        'text/plain;charset=utf-8'
-      );
+      downloadFileContent(output, `${safeName}-chat-${dateStamp}.txt`, 'text/plain;charset=utf-8');
       setExportImportFeedback({
         kind: 'success',
-        message: `Exported ${activeChar.name}'s chat (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .txt.`,
+        message: `Exported ${activeChar.name}'s story transcript (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .txt.`,
       });
     } catch (err: any) {
       setExportImportFeedback({
@@ -3796,61 +3763,21 @@ export default function App() {
         await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
       ).filter((m) => !m.isHistory);
       const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
-      const historyText = getClampedCharacterHistory(activeChar.history);
-      const journalText = getEffectiveStoryJournal(activeChar);
-      const exportedDate = new Date().toLocaleString();
-
-      const lines: string[] = [
-        `# ${activeChar.name} — Chat Transcript`,
-        '',
-        `- **Character:** ${activeChar.name} (${activeChar.gender})`,
-        `- **Player Persona:** ${activeChatPersona.name} (${activeChatPersona.gender})`,
-        `- **Chat Style:** ${MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label}`,
-        `- **World Setting:** ${resolvedSetting.name} — ${resolvedSetting.description}`,
-        `- **Exported:** ${exportedDate}`,
-      ];
-
-      if (journalText) {
-        lines.push('', '## Story Journal', '', journalText);
-      }
-
-      lines.push('', '## Transcript', '');
-
-      if (!historyText && charMessages.length === 0) {
-        lines.push('_No messages yet._');
-      } else {
-        if (historyText) {
-          lines.push(`### History`, '', historyText, '');
-        }
-        for (const msg of charMessages) {
-          const content = msg.content.trim();
-          const quotedLines = content
-            .split('\n')
-            .map((line) => (line ? `> ${line}` : '>'))
-            .join('\n');
-
-          if (msg.role === 'user') {
-            lines.push(`### ${activeChatPersona.name}`, '', content, '');
-          } else if (msg.type === 'thought') {
-            lines.push(`> **✦ Inner Thoughts — ${activeChar.name}**`, '>', quotedLines, '');
-          } else if (msg.type === 'event') {
-            lines.push(`> **⚡ Story Event**`, '>', quotedLines, '');
-          } else {
-            lines.push(`### ${activeChar.name}`, '', content, '');
-          }
-        }
-      }
+      const output = formatStoryTranscriptMarkdown({
+        character: activeChar,
+        persona: activeChatPersona,
+        chatStyleLabel: MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label,
+        settingName: resolvedSetting.name,
+        settingDescription: resolvedSetting.description,
+        messages: charMessages,
+      });
 
       const safeName = sanitizeExportFilename(activeChar.name);
       const dateStamp = new Date().toISOString().slice(0, 10);
-      downloadFileContent(
-        lines.join('\n'),
-        `${safeName}-chat-${dateStamp}.md`,
-        'text/markdown;charset=utf-8'
-      );
+      downloadFileContent(output, `${safeName}-chat-${dateStamp}.md`, 'text/markdown;charset=utf-8');
       setExportImportFeedback({
         kind: 'success',
-        message: `Exported ${activeChar.name}'s chat (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .md.`,
+        message: `Exported ${activeChar.name}'s story transcript (${charMessages.length} message${charMessages.length === 1 ? '' : 's'}) as .md.`,
       });
     } catch (err: any) {
       setExportImportFeedback({
@@ -7719,8 +7646,8 @@ export default function App() {
                     </h3>
                     <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                       {activeChar
-                        ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) and journal in a readable format.`
-                        : 'Select an active character to export their chat transcript.'}
+                        ? `Save ${activeChar.name}'s current conversation (${messages.length} message${messages.length === 1 ? '' : 's'}) with World Setting and character profiles in a readable story format.`
+                        : 'Select an active character to export their story transcript.'}
                     </p>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">

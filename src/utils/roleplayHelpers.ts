@@ -7,11 +7,13 @@ import {
   FREE_MODELS,
   type CharacterProfile,
   type ChatApiContent,
+  type ChatMessage,
   type ChatStyleId,
   type CustomModel,
   type OpenRouterChatCompletionResponse,
   type SettingPreset,
   type StyleConfigs,
+  type UserPersona,
 } from '../types/chat';
 
 // --- Pure Normalization, Parsing & Formatting Helpers ---
@@ -774,4 +776,170 @@ export async function finalizeJournalText(
 
   // Mathematical hard-ceiling invariant: never return > FIELD_LIMITS.storyJournal (2000)
   return finalized.length <= maxChars ? finalized : finalized.slice(0, maxChars).trimEnd();
+}
+
+// --- Story Transcript Exporters (.md / .txt) ---
+
+export interface StoryTranscriptExportInput {
+  character: Pick<CharacterProfile, 'name' | 'gender' | 'appearance' | 'personality' | 'history'>;
+  persona: Pick<UserPersona, 'name' | 'gender' | 'appearance' | 'personality' | 'background'>;
+  chatStyleLabel: string;
+  settingName: string;
+  settingDescription?: string;
+  messages: ChatMessage[];
+  exportedAt?: string;
+}
+
+function formatBlockquote(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => (line ? `> ${line}` : '>'))
+    .join('\n');
+}
+
+export function formatStoryTranscriptMarkdown(input: StoryTranscriptExportInput): string {
+  const charName = input.character.name.trim() || 'Character';
+  const charGender = input.character.gender;
+  const charAppearance = (input.character.appearance || '').trim();
+  const charPersonality = (input.character.personality || '').trim();
+
+  const personaName = input.persona.name.trim() || 'Player';
+  const personaGender = input.persona.gender;
+  const personaAppearance = (input.persona.appearance || '').trim();
+  const personaPersonality = (input.persona.personality || '').trim();
+  const personaBackground = (input.persona.background || '').trim();
+
+  const settingName = input.settingName.trim() || 'Custom Setting';
+  const settingDescription = (input.settingDescription || '').trim();
+  const exportedDate = input.exportedAt ?? new Date().toLocaleString();
+  const historyText = getClampedCharacterHistory(input.character.history).replace(/\r\n/g, '\n');
+  const transcriptMessages = input.messages.filter((m) => !m.isHistory);
+
+  const lines: string[] = [
+    `# ${charName} — Story Transcript`,
+    '',
+    `- **Chat Style:** ${input.chatStyleLabel}`,
+    `- **Exported:** ${exportedDate}`,
+    '',
+    '## World Setting',
+    '',
+    settingName,
+  ];
+
+  if (settingDescription) {
+    lines.push('', settingDescription);
+  }
+
+  lines.push('', `## Character Profile — ${charName} (${charGender})`);
+  const charBullets: string[] = [];
+  if (charAppearance) charBullets.push(`- **Appearance:** ${charAppearance}`);
+  if (charPersonality) charBullets.push(`- **Personality:** ${charPersonality}`);
+  if (charBullets.length > 0) {
+    lines.push('', ...charBullets);
+  }
+
+  lines.push('', `## Character Profile — ${personaName} (${personaGender})`);
+  const personaBullets: string[] = [];
+  if (personaAppearance) personaBullets.push(`- **Appearance:** ${personaAppearance}`);
+  if (personaPersonality) personaBullets.push(`- **Personality:** ${personaPersonality}`);
+  if (personaBackground) personaBullets.push(`- **Background:** ${personaBackground}`);
+  if (personaBullets.length > 0) {
+    lines.push('', ...personaBullets);
+  }
+
+  lines.push('', '## Transcript', '');
+
+  if (!historyText && transcriptMessages.length === 0) {
+    lines.push('_No messages yet._');
+  } else {
+    if (historyText) {
+      lines.push('### History', '', historyText, '');
+    }
+    for (const msg of transcriptMessages) {
+      const content = msg.content.replace(/\r\n/g, '\n').trim();
+      if (!content) continue;
+
+      if (msg.role === 'user') {
+        lines.push(`### ${personaName}`, '', content, '');
+      } else if (msg.type === 'thought') {
+        lines.push(`> **Inner Thoughts — ${charName}**`, '>', formatBlockquote(content), '');
+      } else if (msg.type === 'event') {
+        lines.push('> **Story Event**', '>', formatBlockquote(content), '');
+      } else {
+        lines.push(`### ${charName}`, '', content, '');
+      }
+    }
+  }
+
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+export function formatStoryTranscriptTxt(input: StoryTranscriptExportInput): string {
+  const charName = input.character.name.trim() || 'Character';
+  const charGender = input.character.gender;
+  const charAppearance = (input.character.appearance || '').trim();
+  const charPersonality = (input.character.personality || '').trim();
+
+  const personaName = input.persona.name.trim() || 'Player';
+  const personaGender = input.persona.gender;
+  const personaAppearance = (input.persona.appearance || '').trim();
+  const personaPersonality = (input.persona.personality || '').trim();
+  const personaBackground = (input.persona.background || '').trim();
+
+  const settingName = input.settingName.trim() || 'Custom Setting';
+  const settingDescription = (input.settingDescription || '').trim();
+  const exportedDate = input.exportedAt ?? new Date().toLocaleString();
+  const historyText = getClampedCharacterHistory(input.character.history).replace(/\r\n/g, '\n');
+  const transcriptMessages = input.messages.filter((m) => !m.isHistory);
+
+  const lines: string[] = [
+    `${charName} — Story Transcript`,
+    '==================================================',
+    `Chat Style: ${input.chatStyleLabel}`,
+    `Exported: ${exportedDate}`,
+    '',
+    '--- WORLD SETTING ---',
+    settingName,
+  ];
+
+  if (settingDescription) {
+    lines.push(settingDescription);
+  }
+
+  lines.push('', `--- CHARACTER PROFILE — ${charName} (${charGender}) ---`);
+  if (charAppearance) lines.push(`- Appearance: ${charAppearance}`);
+  if (charPersonality) lines.push(`- Personality: ${charPersonality}`);
+
+  lines.push('', `--- CHARACTER PROFILE — ${personaName} (${personaGender}) ---`);
+  if (personaAppearance) lines.push(`- Appearance: ${personaAppearance}`);
+  if (personaPersonality) lines.push(`- Personality: ${personaPersonality}`);
+  if (personaBackground) lines.push(`- Background: ${personaBackground}`);
+
+  lines.push('', '--- TRANSCRIPT ---', '');
+
+  if (!historyText && transcriptMessages.length === 0) {
+    lines.push('(No messages yet.)');
+  } else {
+    if (historyText) {
+      lines.push('[HISTORY]', historyText, '');
+    }
+    for (const msg of transcriptMessages) {
+      const content = msg.content.replace(/\r\n/g, '\n').trim();
+      if (!content) continue;
+
+      if (msg.role === 'user') {
+        lines.push(`[${personaName}]`);
+      } else if (msg.type === 'thought') {
+        lines.push(`[Inner Thoughts — ${charName}]`);
+      } else if (msg.type === 'event') {
+        lines.push('[Story Event]');
+      } else {
+        lines.push(`[${charName}]`);
+      }
+      lines.push(content, '');
+    }
+  }
+
+  return lines.join('\n').trimEnd() + '\n';
 }
