@@ -5362,37 +5362,8 @@ export default function App() {
           </button>
         </div>
 
-        {/* Right Controls: Journal Quick Button + Hamburger Menu */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={openJournalModal}
-            disabled={!activeChar}
-            aria-label="Open Journal"
-            title="Open Journal"
-            className="relative flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-dc-bg hover:bg-dc-burgundy/40 disabled:opacity-40 text-dc-gold rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 text-xs font-medium transition-colors"
-          >
-            <svg
-              className="w-4 h-4 sm:hidden"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2}
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"
-              />
-            </svg>
-            <span className="hidden sm:inline">Journal</span>
-            {isUpdatingJournal ? (
-              <span className="w-2 h-2 rounded-full bg-dc-gold animate-pulse" />
-            ) : currentEffectiveJournal ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-dc-crimson ring-1 ring-dc-gold" />
-            ) : null}
-          </button>
-
+        {/* Right Controls: Hamburger Menu */}
+        <div className="flex items-center shrink-0">
           <div className="relative">
             <button
               type="button"
@@ -5432,12 +5403,12 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={openJournalModal}
+                    onClick={openPersonaManagerModal}
                     className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
-                    <span>Journal</span>
-                    <span className="text-xs text-dc-gold/80">
-                      {currentEffectiveJournal ? 'Active' : 'Empty'}
+                    <span>My Personas</span>
+                    <span className="text-xs text-dc-gold/80 truncate max-w-[85px]">
+                      {personas.length > 0 ? activeChatPersona.name : 'Create'}
                     </span>
                   </button>
 
@@ -5454,12 +5425,12 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={openPersonaManagerModal}
+                    onClick={openJournalModal}
                     className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
                   >
-                    <span>My Personas</span>
-                    <span className="text-xs text-dc-gold/80 truncate max-w-[85px]">
-                      {personas.length > 0 ? activeChatPersona.name : 'Create'}
+                    <span>Journal</span>
+                    <span className="text-xs text-dc-gold/80">
+                      {currentEffectiveJournal ? 'Active' : 'Empty'}
                     </span>
                   </button>
 
@@ -5510,10 +5481,10 @@ export default function App() {
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setIsMenuOpen(false)}
-                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
+                    className="w-full text-left px-4 py-1.5 text-xs hover:bg-dc-burgundy/40 text-dc-ink/70 hover:text-dc-ink flex items-center justify-between transition-colors"
                   >
                     <span>GitHub</span>
-                    <span className="text-xs text-dc-gold/80">Open Source ↗</span>
+                    <span className="text-[11px] text-dc-gold/65">Open Source ↗</span>
                   </a>
                 </div>
               </>
