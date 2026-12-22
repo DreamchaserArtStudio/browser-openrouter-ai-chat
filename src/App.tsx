@@ -997,6 +997,7 @@ export default function App() {
   const [personaFormBackground, setPersonaFormBackground] = useState('');
   const [personaFormIsDefault, setPersonaFormIsDefault] = useState(true);
   const [personaFormError, setPersonaFormError] = useState('');
+  const [personaStarterId, setPersonaStarterId] = useState('');
 
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [editingSettingsStyle, setEditingSettingsStyle] =
@@ -2999,6 +3000,7 @@ export default function App() {
     setPersonaFormBackground('');
     setPersonaFormIsDefault(personas.length === 0);
     setPersonaFormError('');
+    setPersonaStarterId('');
     setIsPersonaOnboardingRequired(onboarding);
     setPersonaReturnToCharModal(returnToChar);
     if (returnToChar) {
@@ -3018,6 +3020,7 @@ export default function App() {
     setPersonaFormBackground(persona.background || '');
     setPersonaFormIsDefault(Boolean(persona.isDefault) || personas.length <= 1);
     setPersonaFormError('');
+    setPersonaStarterId('');
     setIsPersonaOnboardingRequired(false);
     setPersonaReturnToCharModal(false);
   };
@@ -3159,6 +3162,77 @@ export default function App() {
     if (editingPersonaId === targetPersona.id) {
       setPersonaFormIsDefault(true);
     }
+  };
+
+  const buildClonedPersonaDraft = (
+    targetPersona: UserPersona,
+    existingPersonas: UserPersona[]
+  ): UserPersona => {
+    const existingNames = new Set(existingPersonas.map((p) => p.name.trim().toLowerCase()));
+    const hasDefault = existingPersonas.some((p) => p.isDefault);
+    const baseName = targetPersona.name.replace(/\s+\(Copy(?:\s+\d+)?\)$/i, '').trim() || 'Persona';
+
+    let copyName = '';
+    for (let index = 1; index < 1000; index += 1) {
+      const suffix = index === 1 ? ' (Copy)' : ` (Copy ${index})`;
+      const maxBaseLen = Math.max(1, FIELD_LIMITS.personaName - suffix.length);
+      const candidate = `${baseName.slice(0, maxBaseLen).trimEnd()}${suffix}`;
+      if (!existingNames.has(candidate.toLowerCase())) {
+        copyName = candidate;
+        break;
+      }
+    }
+    if (!copyName) {
+      copyName = baseName.slice(0, FIELD_LIMITS.personaName);
+    }
+
+    return {
+      name: copyName,
+      gender: targetPersona.gender || 'Female',
+      personality: targetPersona.personality || '',
+      appearance: targetPersona.appearance || '',
+      background: targetPersona.background || '',
+      isDefault: !hasDefault,
+      createdAt: Date.now(),
+    };
+  };
+
+  const handleSelectPersonaStarter = (starterValue: string) => {
+    setPersonaStarterId(starterValue);
+    setPersonaFormError('');
+    if (!starterValue) {
+      setPersonaFormName('');
+      setPersonaFormGender('Female');
+      setPersonaFormAppearance('');
+      setPersonaFormPersonality('');
+      setPersonaFormBackground('');
+      setPersonaFormIsDefault(!personas.some((p) => p.isDefault));
+      return;
+    }
+
+    const sourceId = Number(starterValue);
+    const sourcePersona = personas.find((p) => p.id === sourceId);
+    if (!sourcePersona) return;
+
+    const draft = buildClonedPersonaDraft(sourcePersona, personas);
+    setPersonaFormName(draft.name);
+    setPersonaFormGender(draft.gender);
+    setPersonaFormAppearance(draft.appearance);
+    setPersonaFormPersonality(draft.personality);
+    setPersonaFormBackground(draft.background || '');
+    setPersonaFormIsDefault(draft.isDefault);
+  };
+
+  const handleDuplicatePersona = async (targetPersona: UserPersona) => {
+    const existing = await db.personas.orderBy('createdAt').toArray();
+    const clonedPersona = buildClonedPersonaDraft(targetPersona, existing);
+
+    const newId = (await db.personas.add(clonedPersona)) as number;
+    const savedClone: UserPersona = { ...clonedPersona, id: newId };
+    await refreshPersonasState();
+    openEditPersonaForm(savedClone);
+    setPersonaFormError('');
+    showToast(`Duplicated persona "${clonedPersona.name}".`);
   };
 
   const performDeletePersona = async (targetPersona: UserPersona) => {
@@ -7145,7 +7219,7 @@ export default function App() {
 
       {/* Full-Screen My Personas & Onboarding Modal */}
       {isPersonaModalOpen && (
-        <div className="dc-modal-screen">
+        <div className="dc-modal-screen overflow-hidden">
           <div className="dc-modal-header">
             <div>
               {isPersonaOnboardingRequired && !apiKey.trim() && (
@@ -7172,7 +7246,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
+          <div className="flex-1 min-h-0 dc-modal-scroll p-4 space-y-4 max-w-2xl w-full mx-auto">
             {isPersonaOnboardingRequired && (
               <div className="dc-card p-3.5 border-dc-gold/50 rounded-xl text-xs text-dc-ink/85 leading-relaxed">
                 <p className="font-semibold text-dc-gold mb-1">Welcome to Dark Chat</p>
@@ -7242,17 +7316,36 @@ export default function App() {
                             {!persona.isDefault && (
                               <button
                                 type="button"
-                                onClick={() => handleSetDefaultPersona(persona)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSetDefaultPersona(persona);
+                                }}
                                 className="px-2 py-1 bg-dc-bg hover:bg-dc-burgundy/45 text-dc-gold border border-dc-gold/30 rounded-lg text-[11px] transition-colors"
                               >
                                 Set Default
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDuplicatePersona(persona);
+                              }}
+                              title="Duplicate persona"
+                              aria-label={`Duplicate ${persona.name}`}
+                              className="p-1.5 text-dc-gold/80 hover:text-white rounded-lg hover:bg-dc-burgundy/50 border border-transparent hover:border-dc-gold/30 text-xs transition-colors"
+                            >
+                              ⎘
+                            </button>
                             {personas.length > 1 && (
                               <button
                                 type="button"
-                                onClick={() => handleDeletePersona(persona)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeletePersona(persona);
+                                }}
                                 title="Delete persona"
+                                aria-label={`Delete ${persona.name}`}
                                 className="p-1.5 text-dc-ink/55 hover:text-dc-gold rounded-lg hover:bg-dc-burgundy/50 text-xs"
                               >
                                 ✕
@@ -7274,6 +7367,33 @@ export default function App() {
                   </h3>
                 </div>
               )}
+
+              {!isPersonaOnboardingRequired &&
+                editingPersonaId === null &&
+                personas.length > 0 && (
+                  <div className="dc-card p-3 space-y-1.5">
+                    <label
+                      htmlFor="persona-starter-select"
+                      className="block text-xs font-medium text-dc-gold"
+                    >
+                      Start from existing
+                    </label>
+                    <select
+                      id="persona-starter-select"
+                      value={personaStarterId}
+                      onChange={(e) => handleSelectPersonaStarter(e.target.value)}
+                      className="dc-input-dark py-2 text-xs"
+                    >
+                      <option value="">Blank (start from scratch)</option>
+                      {personas.map((p) => (
+                        <option key={p.id ?? p.name} value={p.id !== undefined ? String(p.id) : ''}>
+                          {p.name} ({p.gender}
+                          {p.isDefault ? ' · Default' : ''})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1">
@@ -7326,7 +7446,7 @@ export default function App() {
                     max={FIELD_LIMITS.personaPersonality}
                   />
                 </div>
-                <textarea
+                <AutoResizeTextarea
                   rows={3}
                   maxLength={FIELD_LIMITS.personaPersonality}
                   value={personaFormPersonality}
@@ -7336,7 +7456,7 @@ export default function App() {
                     )
                   }
                   placeholder="How you act, speak, and carry yourself..."
-                  className="dc-input"
+                  className="dc-input dc-textarea-autoresize resize-none overflow-hidden"
                 />
               </div>
 
@@ -7350,7 +7470,7 @@ export default function App() {
                     max={FIELD_LIMITS.personaAppearance}
                   />
                 </div>
-                <textarea
+                <AutoResizeTextarea
                   rows={3}
                   maxLength={FIELD_LIMITS.personaAppearance}
                   value={personaFormAppearance}
@@ -7360,7 +7480,7 @@ export default function App() {
                     )
                   }
                   placeholder="Your physical features, style, and outfit..."
-                  className="dc-input"
+                  className="dc-input dc-textarea-autoresize resize-none overflow-hidden"
                 />
               </div>
 
@@ -7374,7 +7494,7 @@ export default function App() {
                     max={FIELD_LIMITS.personaBackground}
                   />
                 </div>
-                <textarea
+                <AutoResizeTextarea
                   rows={3}
                   maxLength={FIELD_LIMITS.personaBackground}
                   value={personaFormBackground}
@@ -7384,7 +7504,7 @@ export default function App() {
                     )
                   }
                   placeholder="Past history, social position, titles, reputation, or role in the world..."
-                  className="dc-input"
+                  className="dc-input dc-textarea-autoresize resize-none overflow-hidden"
                 />
               </div>
 
