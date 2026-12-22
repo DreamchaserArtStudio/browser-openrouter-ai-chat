@@ -959,11 +959,14 @@ export function formatStoryTranscriptTxt(input: StoryTranscriptExportInput): str
   return lines.join('\n').trimEnd() + '\n';
 }
 
-// --- Story Adaptation Prompt & OpenRouter Request Builder ---
+// --- Story Adaptation Prompt, Continuation Helpers & OpenRouter Request Builders ---
+
+export const STORY_EDITED_SUMMARIZE_THRESHOLD = 15000;
+export const STORY_SUMMARY_MAX_CHARS = 850;
 
 export const STORY_ADAPTATION_SYSTEM_PROMPT = `Adapt the provided transcript into a cohesive short story in **tight third-person limited POV of the AI-controlled character**.
 
-Write in **simple past tense** throughout; use past perfect only when referring to events that occurred before the narrative's starting timeline.
+Write in simple past tense throughout (reserve past perfect only for true anterior flashbacks before the scene begins).
 
 Develop the character’s inner thoughts, emotions, and psychological depth based on their established personality, dialogue, and reactions. Never invent the user's character's thoughts, feelings, motives, or intentions; preserve ambiguity.
 
@@ -973,11 +976,428 @@ Use polished, engaging prose with natural internal reflection, subtext, and vivi
 
 Begin with a short, evocative title. Let the narrative deepen what is already present in the source, without changing what happened.`;
 
-export function buildStoryOpenRouterRequestConfig(params: {
+export const STORY_INITIAL_ADDENDUM = `Output format (follow strictly, with no commentary outside the tags):
+<<<STORY>>>
+[Short title on the first line, blank line, then the story prose]
+<<<END_STORY>>>
+<<<SUMMARY>>>
+[3-5 short bulleted or single-sentence continuity facts (max ~600-800 chars / ~100-130 words) covering only: setting/constraints, character dynamic, key plot turn, and immediate open hook. No scene-by-scene recaps or restated prose.]
+<<<END_SUMMARY>>>`;
+
+export const STORY_CONTINUATION_ADDENDUM = `Continue the existing story seamlessly from the provided rolling summary and final paragraphs using only the new transcript messages. Output only the continuation prose (do not repeat earlier paragraphs or restart the title) and an updated compact rolling summary.
+
+Output format (follow strictly, with no commentary outside the tags):
+<<<STORY>>>
+[Continuation prose only]
+<<<END_STORY>>>
+<<<SUMMARY>>>
+[3-5 short bulleted or single-sentence continuity facts (max ~600-800 chars / ~100-130 words) covering only: setting/constraints, character dynamic, key plot turn, and immediate open hook. No scene-by-scene recaps or restated prose.]
+<<<END_SUMMARY>>>`;
+
+export const STORY_EDITED_REFRESH_ADDENDUM = `The user edited the existing story text below. Treat the edited story as canon: preserve its voice, edits, and events. If new transcript messages are provided, continue seamlessly from the edited story using only those new events. Otherwise, refresh cohesion lightly only if needed without discarding the user's edits. Return the complete updated story and a refreshed compact rolling summary.
+
+Output format (follow strictly, with no commentary outside the tags):
+<<<STORY>>>
+[Short title on the first line, blank line, then the full updated story prose]
+<<<END_STORY>>>
+<<<SUMMARY>>>
+[3-5 short bulleted or single-sentence continuity facts (max ~600-800 chars / ~100-130 words) covering only: setting/constraints, character dynamic, key plot turn, and immediate open hook. No scene-by-scene recaps or restated prose.]
+<<<END_SUMMARY>>>`;
+
+export const STORY_PRE_SUMMARY_SYSTEM_PROMPT = `Write a compact continuity handoff recap of the provided story as 3-5 short bulleted or single-sentence facts (max ~600-800 chars / ~100-130 words).
+
+Cover only continuity-critical state:
+- Setting/constraints
+- Character dynamic
+- Key plot turn
+- Immediate open hook
+
+Do NOT write scene-by-scene recaps or restate prose. Output only the 3-5 facts with no headings, preamble, tags, or commentary.`;
+
+export type StoryGenerationMode = 'initial' | 'continuation' | 'edited-refresh';
+
+export function formatStoryTranscriptHeadersOnly(
+  input: Omit<StoryTranscriptExportInput, 'messages' | 'includeExportMeta' | 'exportedAt'>
+): string {
+  const charName = input.character.name.trim() || 'Character';
+  const charGender = input.character.gender;
+  const charAppearance = (input.character.appearance || '').trim();
+  const charPersonality = (input.character.personality || '').trim();
+
+  const personaName = input.persona.name.trim() || 'Player';
+  const personaGender = input.persona.gender;
+  const personaAppearance = (input.persona.appearance || '').trim();
+  const personaPersonality = (input.persona.personality || '').trim();
+  const personaBackground = (input.persona.background || '').trim();
+
+  const settingName = input.settingName.trim() || 'Custom Setting';
+  const settingDescription = (input.settingDescription || '').trim();
+
+  const lines: string[] = ['## World Setting', '', settingName];
+  if (settingDescription) {
+    lines.push('', settingDescription);
+  }
+
+  lines.push('', `## Character Profile — ${charName} (${charGender})`);
+  const charBullets: string[] = [];
+  if (charAppearance) charBullets.push(`- **Appearance:** ${charAppearance}`);
+  if (charPersonality) charBullets.push(`- **Personality:** ${charPersonality}`);
+  if (charBullets.length > 0) {
+    lines.push('', ...charBullets);
+  }
+
+  lines.push('', `## Character Profile — ${personaName} (${personaGender})`);
+  const personaBullets: string[] = [];
+  if (personaAppearance) personaBullets.push(`- **Appearance:** ${personaAppearance}`);
+  if (personaPersonality) personaBullets.push(`- **Personality:** ${personaPersonality}`);
+  if (personaBackground) personaBullets.push(`- **Background:** ${personaBackground}`);
+  if (personaBullets.length > 0) {
+    lines.push('', ...personaBullets);
+  }
+
+  return lines.join('\n').trimEnd();
+}
+
+export function formatStoryTranscriptMessagesOnly(input: {
+  character: Pick<CharacterProfile, 'name' | 'history'>;
+  persona: Pick<UserPersona, 'name'>;
+  messages: ChatMessage[];
+  includeHistory?: boolean;
+}): string {
+  const charName = input.character.name.trim() || 'Character';
+  const personaName = input.persona.name.trim() || 'Player';
+  const includeHistory = input.includeHistory ?? false;
+  const historyText = includeHistory
+    ? getClampedCharacterHistory(input.character.history).replace(/\r\n/g, '\n')
+    : '';
+  const transcriptMessages = input.messages.filter((m) => !m.isHistory);
+
+  const lines: string[] = [];
+  if (historyText) {
+    lines.push('### History', '', historyText, '');
+  }
+  for (const msg of transcriptMessages) {
+    const content = msg.content.replace(/\r\n/g, '\n').trim();
+    if (!content) continue;
+
+    if (msg.role === 'user') {
+      lines.push(`### ${personaName}`, '', content, '');
+    } else if (msg.type === 'thought') {
+      lines.push(`> **Inner Thoughts — ${charName}**`, '>', formatBlockquote(content), '');
+    } else if (msg.type === 'event') {
+      lines.push('> **Story Event**', '>', formatBlockquote(content), '');
+    } else {
+      lines.push(`### ${charName}`, '', content, '');
+    }
+  }
+
+  return lines.join('\n').trimEnd();
+}
+
+export function getLastParagraphs(text: string, count = 3): string {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  if (!normalized || count <= 0) return '';
+  const paragraphs = normalized
+    .split(/\n\s*\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return paragraphs.slice(-count).join('\n\n');
+}
+
+export function extractStoryTitleAndBody(
+  rawStory: string,
+  fallbackCharacterName: string
+): { title: string; body: string } {
+  const fallbackTitle = `${fallbackCharacterName.trim() || 'Untitled'} — Story`;
+  const normalized = rawStory.replace(/\r\n/g, '\n').trim();
+  if (!normalized) {
+    return { title: fallbackTitle, body: '' };
+  }
+
+  const lines = normalized.split('\n');
+  const firstLineRaw = lines[0].trim();
+
+  // Case 1: Markdown heading on line 1 (e.g., "# The Glass Harbor")
+  const headingMatch = firstLineRaw.match(/^#{1,3}\s+(.+?)\s*#*\s*$/);
+  if (headingMatch) {
+    const title = headingMatch[1].replace(/^\*\*(.+)\*\*$/, '$1').trim() || fallbackTitle;
+    const body = lines.slice(1).join('\n').trim();
+    return { title, body: body || normalized };
+  }
+
+  // Case 2: Bold title line followed by blank line (e.g., "**The Glass Harbor**")
+  const restAfterFirst = lines.slice(1).join('\n');
+  const hasBlankSeparator = lines.length > 2 && lines[1].trim() === '';
+  const boldTitleMatch = firstLineRaw.match(/^\*\*(.+?)\*\*$/);
+  if (boldTitleMatch && hasBlankSeparator && boldTitleMatch[1].trim().length <= 100) {
+    const title = boldTitleMatch[1].trim() || fallbackTitle;
+    const body = restAfterFirst.trim();
+    return { title, body: body || normalized };
+  }
+
+  // Case 3: Short plain title line followed by blank line (no ending period or sentence-length text)
+  const strippedTitle = firstLineRaw.replace(/^["'“”]+|["'“”]+$/g, '').trim();
+  if (
+    hasBlankSeparator &&
+    strippedTitle.length > 0 &&
+    strippedTitle.length <= 80 &&
+    !/[.!?;]$/.test(strippedTitle)
+  ) {
+    const body = restAfterFirst.trim();
+    if (body) {
+      return { title: strippedTitle, body };
+    }
+  }
+
+  return { title: fallbackTitle, body: normalized };
+}
+
+const STORY_OPEN_TAG_RE = /<{2,3}\s*STORY\s*>{2,3}/i;
+const STORY_END_TAG_RE = /<{2,3}\s*(?:\/\s*)?END[_\s-]*STORY\s*>{2,3}/i;
+const SUMMARY_OPEN_TAG_RE = /<{2,3}\s*SUMMARY\s*>{2,3}/i;
+const SUMMARY_END_TAG_RE = /<{2,3}\s*(?:\/\s*)?END[_\s-]*SUMMARY\s*>{2,3}/i;
+const ANY_STORY_DELIMITER_RE =
+  /<{2,3}\s*(?:\/\s*)?(?:END[_\s-]*)?(?:STORY|SUMMARY)\s*>{2,3}/gi;
+const ANY_STORY_DELIMITER_TEST_RE =
+  /<{2,3}\s*(?:\/\s*)?(?:END[_\s-]*)?(?:STORY|SUMMARY)\s*>{2,3}/i;
+
+export function stripStoryDelimiterArtifacts(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  const summaryMatch = SUMMARY_OPEN_TAG_RE.exec(normalized);
+  const withoutSummary =
+    summaryMatch && summaryMatch.index !== undefined
+      ? normalized.slice(0, summaryMatch.index)
+      : normalized;
+
+  const endStoryMatch = STORY_END_TAG_RE.exec(withoutSummary);
+  const withoutTrailingStoryTag =
+    endStoryMatch && endStoryMatch.index !== undefined
+      ? withoutSummary.slice(0, endStoryMatch.index)
+      : withoutSummary;
+
+  const openStoryMatch = STORY_OPEN_TAG_RE.exec(withoutTrailingStoryTag);
+  const afterOpenStory =
+    openStoryMatch && openStoryMatch.index !== undefined
+      ? withoutTrailingStoryTag.slice(openStoryMatch.index + openStoryMatch[0].length)
+      : withoutTrailingStoryTag;
+
+  return afterOpenStory
+    .replace(ANY_STORY_DELIMITER_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function capStorySummary(
+  summary: string,
+  maxChars: number = STORY_SUMMARY_MAX_CHARS
+): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit === 0) return '';
+
+  const cleaned = summary
+    .replace(/\r\n/g, '\n')
+    .replace(ANY_STORY_DELIMITER_RE, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleaned) return '';
+  if (cleaned.length <= limit) return cleaned;
+
+  const window = cleaned.slice(0, limit);
+
+  // Prefer cutting at a complete line/bullet boundary if reasonably filled
+  const lastNewline = window.lastIndexOf('\n');
+  if (lastNewline >= Math.floor(limit * 0.45)) {
+    const candidate = window.slice(0, lastNewline).trimEnd();
+    if (candidate) {
+      return candidate.slice(0, limit).trimEnd();
+    }
+  }
+
+  // Otherwise prefer the last complete sentence boundary within the window
+  const sentenceBoundaryRe = /[.!?]["'”’)\]]*(?=\s|$)/g;
+  let lastSentenceEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = sentenceBoundaryRe.exec(window)) !== null) {
+    lastSentenceEnd = match.index + match[0].length;
+  }
+  if (lastSentenceEnd > 0) {
+    const candidate = window.slice(0, lastSentenceEnd).trimEnd();
+    if (candidate) {
+      return candidate.slice(0, limit).trimEnd();
+    }
+  }
+
+  // Fallback to the last whitespace boundary inside the window
+  const lastSpace = window.search(/\s\S*$/);
+  const cut = lastSpace > 0 ? window.slice(0, lastSpace) : window;
+  return cut.replace(/[\s\-*•:,;]+$/, '').slice(0, limit).trimEnd();
+}
+
+export function sanitizeStoredStoryFields(
+  storyText: string,
+  summary: string,
+  maxSummaryChars: number = STORY_SUMMARY_MAX_CHARS
+): { storyText: string; summary: string; changed: boolean } {
+  const rawStory = typeof storyText === 'string' ? storyText.replace(/\r\n/g, '\n') : '';
+  const rawSummary = typeof summary === 'string' ? summary.replace(/\r\n/g, '\n') : '';
+
+  const summaryMatch = SUMMARY_OPEN_TAG_RE.exec(rawStory);
+  let extractedSummary = '';
+  if (summaryMatch && summaryMatch.index !== undefined) {
+    const afterSummary = rawStory.slice(summaryMatch.index + summaryMatch[0].length);
+    extractedSummary = afterSummary
+      .split(SUMMARY_END_TAG_RE)[0]
+      .replace(ANY_STORY_DELIMITER_RE, '')
+      .trim();
+  }
+
+  const hasStoryDelimiters = ANY_STORY_DELIMITER_TEST_RE.test(rawStory);
+  const cleanedStoryText = hasStoryDelimiters
+    ? stripStoryDelimiterArtifacts(rawStory)
+    : rawStory.trim();
+
+  const candidateSummary = extractedSummary || rawSummary;
+  const cappedSummary = capStorySummary(candidateSummary, maxSummaryChars);
+
+  const changed =
+    cleanedStoryText !== (typeof storyText === 'string' ? storyText : '') ||
+    cappedSummary !== (typeof summary === 'string' ? summary : '');
+
+  return {
+    storyText: cleanedStoryText,
+    summary: cappedSummary,
+    changed,
+  };
+}
+
+export interface ParsedStoryEnvelope {
+  title: string;
+  storyText: string;
+  summary: string;
+  usedFallback: boolean;
+}
+
+export function parseStoryEnvelopeResponse(
+  rawText: string,
+  fallbackCharacterName: string,
+  options: { extractTitle?: boolean; fallbackSummary?: string } = {}
+): ParsedStoryEnvelope {
+  const { extractTitle = true, fallbackSummary = '' } = options;
+  const fallbackTitle = `${fallbackCharacterName.trim() || 'Untitled'} — Story`;
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const safeFallbackSummary = capStorySummary(fallbackSummary, STORY_SUMMARY_MAX_CHARS);
+
+  if (!normalized) {
+    return {
+      title: fallbackTitle,
+      storyText: '',
+      summary: safeFallbackSummary,
+      usedFallback: true,
+    };
+  }
+
+  const finalizeParsed = (
+    rawStoryInput: string,
+    rawSummaryInput: string,
+    usedFallback: boolean,
+    explicitTitle?: string
+  ): ParsedStoryEnvelope => {
+    const cleanStory = stripStoryDelimiterArtifacts(rawStoryInput);
+    const cleanedTitle = explicitTitle?.trim();
+
+    let title = cleanedTitle || fallbackTitle;
+    let body = cleanStory;
+    if (extractTitle && !cleanedTitle && cleanStory) {
+      const split = extractStoryTitleAndBody(cleanStory, fallbackCharacterName);
+      title = split.title;
+      body = split.body;
+    }
+
+    const cappedExplicitSummary = capStorySummary(rawSummaryInput, STORY_SUMMARY_MAX_CHARS);
+    const resolvedSummary =
+      cappedExplicitSummary ||
+      safeFallbackSummary ||
+      capStorySummary(body, Math.min(360, STORY_SUMMARY_MAX_CHARS));
+
+    return {
+      title,
+      storyText: body,
+      summary: resolvedSummary,
+      usedFallback,
+    };
+  };
+
+  // 1. Tolerant delimiter parsing (handles 2-or-3 angle brackets, missing open tag, typoed end tags)
+  const summaryOpenMatch = SUMMARY_OPEN_TAG_RE.exec(normalized);
+  const storyOpenMatch = STORY_OPEN_TAG_RE.exec(normalized);
+  const storyEndMatch = STORY_END_TAG_RE.exec(normalized);
+
+  if (summaryOpenMatch || storyOpenMatch || storyEndMatch) {
+    const summaryStartIdx = summaryOpenMatch?.index;
+    const rawStorySection =
+      summaryStartIdx !== undefined ? normalized.slice(0, summaryStartIdx) : normalized;
+
+    let rawSummarySection = '';
+    if (summaryOpenMatch && summaryStartIdx !== undefined) {
+      const afterSummary = normalized.slice(summaryStartIdx + summaryOpenMatch[0].length);
+      rawSummarySection = afterSummary
+        .split(SUMMARY_END_TAG_RE)[0]
+        .replace(ANY_STORY_DELIMITER_RE, '')
+        .trim();
+    }
+
+    const hasCompleteTags =
+      Boolean(storyOpenMatch) && Boolean(storyEndMatch) && Boolean(summaryOpenMatch);
+
+    const parsed = finalizeParsed(rawStorySection, rawSummarySection, !hasCompleteTags);
+    if (parsed.storyText) {
+      return parsed;
+    }
+  }
+
+  // 2. JSON / fenced JSON fallback
+  const unfenced = normalized
+    .replace(/^```(?:json)?\s*\n?/i, '')
+    .replace(/\n?```$/i, '')
+    .trim();
+  if (unfenced.startsWith('{') && unfenced.endsWith('}')) {
+    try {
+      const parsedJson = JSON.parse(unfenced) as {
+        title?: unknown;
+        story?: unknown;
+        storyText?: unknown;
+        summary?: unknown;
+      };
+      const candidateStory =
+        typeof parsedJson.story === 'string'
+          ? parsedJson.story.trim()
+          : typeof parsedJson.storyText === 'string'
+            ? parsedJson.storyText.trim()
+            : '';
+      if (candidateStory) {
+        const candidateSummary =
+          typeof parsedJson.summary === 'string' ? parsedJson.summary.trim() : '';
+        const explicitTitle =
+          typeof parsedJson.title === 'string' ? parsedJson.title.trim() : '';
+        return finalizeParsed(candidateStory, candidateSummary, true, explicitTitle || undefined);
+      }
+    } catch {
+      // Fall through to raw plain-text fallback below
+    }
+  }
+
+  // 3. Plain-text fallback (never leave raw delimiter markers or crash UI)
+  return finalizeParsed(normalized, '', true);
+}
+
+export function buildStoryGenerationRequestConfig(params: {
   apiKey: string;
   model: string;
   sessionId: string;
-  transcriptMarkdown: string;
+  mode: StoryGenerationMode;
+  userContent: string;
   promptCachingEnabled: boolean;
   temperature?: number;
   maxTokens?: number;
@@ -987,22 +1407,32 @@ export function buildStoryOpenRouterRequestConfig(params: {
     apiKey,
     model,
     sessionId,
-    transcriptMarkdown,
+    mode,
+    userContent,
     promptCachingEnabled,
     temperature = 0.7,
     maxTokens,
     signal,
   } = params;
 
+  const addendum =
+    mode === 'continuation'
+      ? STORY_CONTINUATION_ADDENDUM
+      : mode === 'edited-refresh'
+        ? STORY_EDITED_REFRESH_ADDENDUM
+        : STORY_INITIAL_ADDENDUM;
+
+  const systemText = `${STORY_ADAPTATION_SYSTEM_PROMPT}\n\n${addendum}`;
+
   const systemContent: ChatApiContent = promptCachingEnabled
     ? [
         {
           type: 'text',
-          text: STORY_ADAPTATION_SYSTEM_PROMPT,
+          text: systemText,
           cache_control: { type: 'ephemeral' },
         },
       ]
-    : STORY_ADAPTATION_SYSTEM_PROMPT;
+    : systemText;
 
   return {
     url: 'https://openrouter.ai/api/v1/chat/completions',
@@ -1023,9 +1453,89 @@ export function buildStoryOpenRouterRequestConfig(params: {
         ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         messages: [
           { role: 'system', content: systemContent },
-          { role: 'user', content: transcriptMarkdown },
+          { role: 'user', content: userContent },
         ],
       }),
     },
   };
+}
+
+export function buildEditedStorySummaryRequestConfig(params: {
+  apiKey: string;
+  model: string;
+  sessionId: string;
+  storyText: string;
+  promptCachingEnabled: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+}): JournalOpenRouterRequestConfig {
+  const {
+    apiKey,
+    model,
+    sessionId,
+    storyText,
+    promptCachingEnabled,
+    temperature = 0.3,
+    maxTokens = 320,
+    signal,
+  } = params;
+
+  const systemContent: ChatApiContent = promptCachingEnabled
+    ? [
+        {
+          type: 'text',
+          text: STORY_PRE_SUMMARY_SYSTEM_PROMPT,
+          cache_control: { type: 'ephemeral' },
+        },
+      ]
+    : STORY_PRE_SUMMARY_SYSTEM_PROMPT;
+
+  return {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    init: {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : '',
+        'X-Title': 'Dark Chat',
+      },
+      ...(signal ? { signal } : {}),
+      body: JSON.stringify({
+        model,
+        session_id: sessionId,
+        stream: false,
+        temperature,
+        max_tokens: maxTokens,
+        messages: [
+          { role: 'system', content: systemContent },
+          { role: 'user', content: `Summarize this story:\n\n${storyText}` },
+        ],
+      }),
+    },
+  };
+}
+
+export function buildStoryOpenRouterRequestConfig(params: {
+  apiKey: string;
+  model: string;
+  sessionId: string;
+  transcriptMarkdown: string;
+  promptCachingEnabled: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+}): JournalOpenRouterRequestConfig {
+  return buildStoryGenerationRequestConfig({
+    apiKey: params.apiKey,
+    model: params.model,
+    sessionId: params.sessionId,
+    mode: 'initial',
+    userContent: params.transcriptMarkdown,
+    promptCachingEnabled: params.promptCachingEnabled,
+    temperature: params.temperature,
+    maxTokens: params.maxTokens,
+    signal: params.signal,
+  });
 }

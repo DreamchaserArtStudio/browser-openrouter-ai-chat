@@ -22,27 +22,34 @@ import {
   type OpenRouterChatCompletionResponse,
   type ParsedImportPreview,
   type PromptContentPart,
+  type SavedStory,
   type SettingPreset,
   type StyleConfigs,
   type UserPersona,
 } from './types/chat';
 import {
   JOURNAL_MAX_TOKENS,
+  STORY_EDITED_SUMMARIZE_THRESHOLD,
   buildDefaultStyleConfigs,
   buildDerivedCharacterName,
+  buildEditedStorySummaryRequestConfig,
   buildJournalOpenRouterRequestConfig,
   buildJournalSystemInstruction,
   buildJournalUserPrompt,
-  buildStoryOpenRouterRequestConfig,
+  buildStoryGenerationRequestConfig,
+  capStorySummary,
   downloadFileContent,
   fetchDefaultSettingPresetsFromConfig,
   finalizeJournalText,
   formatCharacterHistoryForJournalTranscript,
+  formatStoryTranscriptHeadersOnly,
   formatStoryTranscriptMarkdown,
+  formatStoryTranscriptMessagesOnly,
   formatStoryTranscriptTxt,
   getAllSettingPresets,
   getClampedCharacterHistory,
   getEffectiveStoryJournal,
+  getLastParagraphs,
   getModelDisplayName,
   getOrCreateCharacterJournalSessionId,
   getOrCreateCharacterSessionId,
@@ -52,11 +59,14 @@ import {
   migrateRemovedModelId,
   normalizeCustomSettingPresets,
   normalizeMemories,
+  parseStoryEnvelopeResponse,
   parseSuggestionsResponse,
   remapImportedJournalLastMessageId,
   resolveCharacterSetting,
   resolveChatStyle,
   sanitizeExportFilename,
+  sanitizeStoredStoryFields,
+  stripStoryDelimiterArtifacts,
   stripTrailingInnerThoughts,
   trimJournalToSentenceBoundary,
 } from './utils/roleplayHelpers';
@@ -79,6 +89,7 @@ export type {
   OpenRouterErrorPayload,
   ParsedImportPreview,
   PromptContentPart,
+  SavedStory,
   SettingPreset,
   StyleConfig,
   StyleConfigs,
@@ -86,12 +97,13 @@ export type {
 } from './types/chat';
 export { FIELD_LIMITS } from './types/chat';
 
-// --- 2. IndexedDB Setup via Dexie (v11) ---
+// --- 2. IndexedDB Setup via Dexie (v12) ---
 class DarkChatDatabase extends Dexie {
   characters!: Table<CharacterProfile>;
   messages!: Table<ChatMessage>;
   customModels!: Table<CustomModel>;
   personas!: Table<UserPersona>;
+  stories!: Table<SavedStory>;
 
   constructor() {
     super('DarkChatDatabase');
@@ -275,6 +287,14 @@ class DarkChatDatabase extends Dexie {
             });
         }
       });
+
+    this.version(12).stores({
+      characters: '++id, name, createdAt',
+      messages: '++id, characterId, role, type, timestamp',
+      customModels: '++id, &slug, createdAt',
+      personas: '++id, name, isDefault, createdAt',
+      stories: '++id, chatId, characterSlug, updatedAt',
+    });
   }
 }
 
@@ -883,10 +903,16 @@ export default function App() {
     }
   });
   const [summaryModel, setSummaryModel] = useState(() =>
-    migrateRemovedModelId(localStorage.getItem('dc_summary_model'))
+    migrateRemovedModelId(
+      localStorage.getItem('dc_summary_model') || localStorage.getItem('journalSummaryModel')
+    )
   );
-  const [storyModel, setStoryModel] = useState(() =>
-    migrateRemovedModelId(localStorage.getItem('dc_story_model'))
+  const [storyGenerationModel, setStoryGenerationModel] = useState(() =>
+    migrateRemovedModelId(
+      localStorage.getItem('dc_story_generation_model') ||
+        localStorage.getItem('dc_story_model') ||
+        localStorage.getItem('storyCreationModel')
+    )
   );
   const [suggestionsEnabled, setSuggestionsEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem('dc_suggestions_enabled');
@@ -994,6 +1020,19 @@ export default function App() {
   const [selectedImportCharIndexes, setSelectedImportCharIndexes] = useState<number[]>([]);
   const [isImporting, setIsImporting] = useState(false);
   const [isGeneratingStory, setIsGeneratingStory] = useState(false);
+  const [savedStories, setSavedStories] = useState<SavedStory[]>([]);
+  const [isLibraryModalOpen, setIsLibraryModalOpen] = useState(false);
+  const [selectedLibraryStoryId, setSelectedLibraryStoryId] = useState<number | null>(null);
+  const [selectedLibraryChatId, setSelectedLibraryChatId] = useState<number | null>(null);
+  const [isLibraryChatPickerOpen, setIsLibraryChatPickerOpen] = useState(false);
+  const [libraryChatStats, setLibraryChatStats] = useState<
+    Record<number, { count: number; lastUpdatedAt: number | null }>
+  >({});
+  const [libraryTitleDraft, setLibraryTitleDraft] = useState('');
+  const [libraryTextDraft, setLibraryTextDraft] = useState('');
+  const [libraryStatus, setLibraryStatus] = useState('');
+  const [libraryError, setLibraryError] = useState('');
+  const [libraryGeneratingLabel, setLibraryGeneratingLabel] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
@@ -1072,8 +1111,8 @@ export default function App() {
     : characters;
   const selectedCustomSummaryModel =
     customModels.find((cm) => cm.slug === summaryModel) || null;
-  const selectedCustomStoryModel =
-    customModels.find((cm) => cm.slug === storyModel) || null;
+  const selectedCustomStoryGenerationModel =
+    customModels.find((cm) => cm.slug === storyGenerationModel) || null;
 
   // Request persistent storage on mount
   useEffect(() => {
@@ -1099,8 +1138,8 @@ export default function App() {
   }, [summaryModel]);
 
   useEffect(() => {
-    localStorage.setItem('dc_story_model', storyModel);
-  }, [storyModel]);
+    localStorage.setItem('dc_story_generation_model', storyGenerationModel);
+  }, [storyGenerationModel]);
 
   useEffect(() => {
     localStorage.setItem('dc_suggestions_enabled', String(suggestionsEnabled));
@@ -1384,14 +1423,18 @@ export default function App() {
         return changed ? next : prev;
       });
 
-      const savedSummaryModel = localStorage.getItem('dc_summary_model');
+      const savedSummaryModel =
+        localStorage.getItem('dc_summary_model') || localStorage.getItem('journalSummaryModel');
       if (savedSummaryModel && !isKnownModel(savedSummaryModel)) {
         setSummaryModel(FREE_MODELS[0].id);
       }
 
-      const savedStoryModel = localStorage.getItem('dc_story_model');
-      if (savedStoryModel && !isKnownModel(savedStoryModel)) {
-        setStoryModel(FREE_MODELS[0].id);
+      const savedStoryGenerationModel =
+        localStorage.getItem('dc_story_generation_model') ||
+        localStorage.getItem('dc_story_model') ||
+        localStorage.getItem('storyCreationModel');
+      if (savedStoryGenerationModel && !isKnownModel(savedStoryGenerationModel)) {
+        setStoryGenerationModel(FREE_MODELS[0].id);
       }
 
       const mergedPresets = await loadDefaultSettingPresets({ replaceExisting: false });
@@ -1474,6 +1517,29 @@ export default function App() {
       const savedCharId = Number(localStorage.getItem('dc_active_char_id'));
       const found = allChars.find((c) => c.id === savedCharId);
       setActiveCharId(found?.id ?? allChars[0]?.id ?? null);
+
+      try {
+        const allStories = await db.stories.orderBy('updatedAt').reverse().toArray();
+        const cleanedStories = await Promise.all(
+          allStories.map(async (story) => {
+            const sanitized = sanitizeStoredStoryFields(story.storyText, story.summary);
+            if (sanitized.changed && story.id !== undefined) {
+              await db.stories.update(story.id, {
+                storyText: sanitized.storyText,
+                summary: sanitized.summary,
+              });
+            }
+            return sanitized.changed
+              ? { ...story, storyText: sanitized.storyText, summary: sanitized.summary }
+              : story;
+          })
+        );
+        if (!cancelled) {
+          setSavedStories(cleanedStories);
+        }
+      } catch {
+        // Ignore initial library read error
+      }
 
       if (allPersonas.length === 0) {
         setEditingPersonaId(null);
@@ -1671,8 +1737,8 @@ export default function App() {
       setSummaryModel(FREE_MODELS[0].id);
     }
 
-    if (storyModel === target.slug) {
-      setStoryModel(FREE_MODELS[0].id);
+    if (storyGenerationModel === target.slug) {
+      setStoryGenerationModel(FREE_MODELS[0].id);
     }
   };
 
@@ -3580,6 +3646,7 @@ export default function App() {
       const allMsgs = await db.messages.toArray();
       const allCustomModels = await db.customModels.orderBy('createdAt').toArray();
       const allPersonas = await db.personas.orderBy('createdAt').toArray();
+      const allStories = await db.stories.orderBy('updatedAt').reverse().toArray();
 
       const perCharacterSessionIds: Record<
         number,
@@ -3602,11 +3669,11 @@ export default function App() {
       const payload = {
         exportType: 'full-backup' as const,
         app: 'Dark Chat',
-        version: 11,
+        version: 12,
         exportedAt: new Date().toISOString(),
         styleConfigs,
         summaryModel,
-        storyModel,
+        storyGenerationModel,
         suggestionsEnabled,
         contextWindowSize,
         autoJournalEnabled,
@@ -3621,6 +3688,7 @@ export default function App() {
           memories: normalizeMemories(c.memories),
         })),
         messages: allMsgs,
+        stories: allStories,
       };
 
       const dateStamp = new Date().toISOString().slice(0, 10);
@@ -3812,93 +3880,585 @@ export default function App() {
     }
   };
 
-  const handleGenerateStoryTxt = async () => {
+  const sanitizeStoriesFromDb = async (stories: SavedStory[]): Promise<SavedStory[]> => {
+    return Promise.all(
+      stories.map(async (story) => {
+        const sanitized = sanitizeStoredStoryFields(story.storyText, story.summary);
+        if (sanitized.changed && story.id !== undefined) {
+          await db.stories.update(story.id, {
+            storyText: sanitized.storyText,
+            summary: sanitized.summary,
+          });
+        }
+        return sanitized.changed
+          ? { ...story, storyText: sanitized.storyText, summary: sanitized.summary }
+          : story;
+      })
+    );
+  };
+
+  const refreshStoriesState = async () => {
+    const rawStories = await db.stories.orderBy('updatedAt').reverse().toArray();
+    const updated = await sanitizeStoriesFromDb(rawStories);
+    setSavedStories(updated);
+    return updated;
+  };
+
+  const refreshLibraryChatStats = useCallback(async () => {
+    const allMsgs = await db.messages.toArray();
+    const stats: Record<number, { count: number; lastUpdatedAt: number | null }> = {};
+    for (const msg of allMsgs) {
+      if (msg.isHistory) continue;
+      const existing = stats[msg.characterId];
+      if (!existing) {
+        stats[msg.characterId] = {
+          count: 1,
+          lastUpdatedAt: typeof msg.timestamp === 'number' ? msg.timestamp : null,
+        };
+      } else {
+        existing.count += 1;
+        if (
+          typeof msg.timestamp === 'number' &&
+          (existing.lastUpdatedAt === null || msg.timestamp > existing.lastUpdatedAt)
+        ) {
+          existing.lastUpdatedAt = msg.timestamp;
+        }
+      }
+    }
+    setLibraryChatStats(stats);
+    return stats;
+  }, []);
+
+  useEffect(() => {
+    if (!isLibraryChatPickerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsLibraryChatPickerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isLibraryChatPickerOpen]);
+
+  const openLibraryModal = async () => {
+    setIsMenuOpen(false);
+    setLibraryError('');
+    setLibraryStatus('');
+    setSelectedLibraryStoryId(null);
+    setIsLibraryChatPickerOpen(false);
+    setSelectedLibraryChatId(activeChar?.id ?? characters[0]?.id ?? null);
+    await Promise.all([
+      refreshStoriesState().catch(() => {}),
+      refreshLibraryChatStats().catch(() => {}),
+    ]);
+    setIsLibraryModalOpen(true);
+  };
+
+  const openLibraryChatPicker = () => {
+    refreshLibraryChatStats().catch(() => {});
+    refreshStoriesState().catch(() => {});
+    setIsLibraryChatPickerOpen(true);
+  };
+
+  const handleSelectLibraryChat = async (chatId: number) => {
+    setSelectedLibraryChatId(chatId);
+    setIsLibraryChatPickerOpen(false);
+    setLibraryError('');
+    setLibraryStatus('');
+    await Promise.all([
+      refreshStoriesState().catch(() => {}),
+      refreshLibraryChatStats().catch(() => {}),
+    ]);
+  };
+
+  const openLibraryStory = (story: SavedStory) => {
+    if (story.id === undefined) return;
+    const sanitized = sanitizeStoredStoryFields(story.storyText, story.summary);
+    setSelectedLibraryStoryId(story.id);
+    setLibraryTitleDraft(story.title);
+    setLibraryTextDraft(sanitized.storyText);
+    setLibraryError('');
+    setLibraryStatus('');
+  };
+
+  const handleSaveLibraryStory = async () => {
+    if (selectedLibraryStoryId === null) return;
+    const cleanedTitle = libraryTitleDraft.trim() || 'Untitled Story';
+    const currentStory = savedStories.find((s) => s.id === selectedLibraryStoryId);
+    const sanitized = sanitizeStoredStoryFields(
+      libraryTextDraft,
+      currentStory?.summary || ''
+    );
+    const cleanedText = sanitized.storyText;
+    if (!cleanedText) {
+      setLibraryError('Story text cannot be empty.');
+      return;
+    }
+
+    const updatedAt = Date.now();
+    await db.stories.update(selectedLibraryStoryId, {
+      title: cleanedTitle,
+      storyText: cleanedText,
+      ...(currentStory && sanitized.summary !== currentStory.summary
+        ? { summary: sanitized.summary }
+        : {}),
+      updatedAt,
+      isEdited: true,
+    });
+    setLibraryTitleDraft(cleanedTitle);
+    setLibraryTextDraft(cleanedText);
+    setLibraryError('');
+    setLibraryStatus('Story saved. Marked as Edited.');
+    await refreshStoriesState();
+    showToast('Saved story changes to Library.');
+  };
+
+  const handleExportLibraryStoryTxt = (story: SavedStory) => {
+    const slug = sanitizeExportFilename(story.characterSlug || story.characterName || 'story');
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `${slug}-story-${dateStamp}.txt`;
+    const cleanText = stripStoryDelimiterArtifacts(story.storyText);
+    const body = `${story.title.trim() ? `${story.title.trim()}\n\n` : ''}${cleanText}\n`;
+    downloadFileContent(body, filename, 'text/plain;charset=utf-8');
+    showToast(`Exported ${filename}.`);
+  };
+
+  const handleDeleteLibraryStory = (story: SavedStory) => {
+    if (story.id === undefined) return;
+    const storyId = story.id;
+    setConfirmDialog({
+      title: 'Delete Saved Story',
+      message: `Delete "${story.title}" from your Library? This does not delete your chat history.`,
+      confirmLabel: 'Delete Story',
+      onConfirm: async () => {
+        await db.stories.delete(storyId);
+        await refreshStoriesState();
+        if (selectedLibraryStoryId === storyId) {
+          setSelectedLibraryStoryId(null);
+          setLibraryTitleDraft('');
+          setLibraryTextDraft('');
+        }
+        setLibraryStatus('Story deleted from Library.');
+        showToast('Story deleted from Library.');
+      },
+    });
+  };
+
+  const generateOrContinueStory = async (
+    targetChar: CharacterProfile,
+    options: { forceRegenerate?: boolean } = {}
+  ) => {
     if (isGeneratingStory) return;
-    if (!activeChar || activeChar.id === undefined) {
-      setExportImportFeedback({
-        kind: 'error',
-        message: 'No active character selected to generate a story.',
-      });
+    if (targetChar.id === undefined) {
+      setLibraryError('Select a character chat before generating a story.');
       return;
     }
 
     const cleanApiKey = apiKey.trim();
     if (!cleanApiKey) {
       const msg = 'Please enter your OpenRouter API key first (Menu → Models).';
-      setExportImportFeedback({ kind: 'error', message: msg });
+      setLibraryError(msg);
       showToast(msg);
       return;
     }
 
+    const charId = targetChar.id;
+    const charPersona: UserPersona =
+      (targetChar.personaId !== undefined
+        ? personas.find((p) => p.id === targetChar.personaId)
+        : undefined) ||
+      defaultPersona ||
+      FALLBACK_EMPTY_PERSONA;
+
     setIsGeneratingStory(true);
-    setExportImportFeedback(null);
+    setLibraryError('');
+    setLibraryStatus('');
 
     try {
       const charMessages = (
-        await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
+        await db.messages.where('characterId').equals(charId).sortBy('timestamp')
       ).filter((m) => !m.isHistory);
-      const historyText = getClampedCharacterHistory(activeChar.history);
+      const transcriptMessageCount = charMessages.length;
+      const historyText = getClampedCharacterHistory(targetChar.history);
 
-      if (!historyText && charMessages.length === 0) {
+      if (!historyText && transcriptMessageCount === 0) {
         throw new Error('Add some story messages or character history before generating a story.');
       }
 
-      const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
-      const leanTranscript = formatStoryTranscriptMarkdown({
-        character: activeChar,
-        persona: activeChatPersona,
-        chatStyleLabel: MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label,
+      const existingMatches = await db.stories.where('chatId').equals(charId).toArray();
+      const rawExisting = existingMatches.sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+      let existing = rawExisting;
+      if (rawExisting) {
+        const sanitizedExisting = sanitizeStoredStoryFields(
+          rawExisting.storyText,
+          rawExisting.summary
+        );
+        if (sanitizedExisting.changed && rawExisting.id !== undefined) {
+          await db.stories.update(rawExisting.id, {
+            storyText: sanitizedExisting.storyText,
+            summary: sanitizedExisting.summary,
+          });
+        }
+        existing = sanitizedExisting.changed
+          ? {
+              ...rawExisting,
+              storyText: sanitizedExisting.storyText,
+              summary: sanitizedExisting.summary,
+            }
+          : rawExisting;
+      }
+      const resolvedSetting = resolveCharacterSetting(targetChar, customSettingPresets);
+      const chatStyleLabel =
+        MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(targetChar.chatStyle)].label;
+      const activeStoryModel = storyGenerationModel.trim() || FREE_MODELS[0].id;
+      const activeSummaryModel = summaryModel.trim() || FREE_MODELS[0].id;
+      const storySessionId = getOrCreateCharacterStorySessionId(charId);
+      const charSlug = sanitizeExportFilename(targetChar.name);
+
+      const callStoryModel = async (
+        mode: 'initial' | 'continuation' | 'edited-refresh',
+        userContent: string
+      ) => {
+        const requestConfig = buildStoryGenerationRequestConfig({
+          apiKey: cleanApiKey,
+          model: activeStoryModel,
+          sessionId: storySessionId,
+          mode,
+          userContent,
+          promptCachingEnabled,
+        });
+        const response = await fetch(requestConfig.url, requestConfig.init);
+        if (!response.ok) {
+          const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
+          throw new Error(
+            errData.error?.message || `Story generation failed (${response.status}).`
+          );
+        }
+        const data = (await response.json()) as OpenRouterChatCompletionResponse;
+        const choice = data.choices?.[0];
+        const rawText = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+        if (!rawText.trim()) {
+          const reasonHint =
+            choice?.finish_reason === 'length'
+              ? ' The model hit its token limit before writing output.'
+              : ' The model returned an empty response.';
+          throw new Error(
+            `No story text returned by ${activeStoryModel}.${reasonHint} Try selecting a different Story Generation Model in Models.`
+          );
+        }
+        return rawText;
+      };
+
+      const callSummaryModel = async (storyTextToSummarize: string) => {
+        const requestConfig = buildEditedStorySummaryRequestConfig({
+          apiKey: cleanApiKey,
+          model: activeSummaryModel,
+          sessionId: storySessionId,
+          storyText: storyTextToSummarize,
+          promptCachingEnabled,
+        });
+        const response = await fetch(requestConfig.url, requestConfig.init);
+        if (!response.ok) {
+          const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
+          throw new Error(
+            errData.error?.message || `Story summarization failed (${response.status}).`
+          );
+        }
+        const data = (await response.json()) as OpenRouterChatCompletionResponse;
+        const choice = data.choices?.[0];
+        const rawSummary =
+          typeof choice?.message?.content === 'string' ? choice.message.content.trim() : '';
+        const cappedSummary = capStorySummary(rawSummary);
+        if (!cappedSummary) {
+          throw new Error(
+            `No summary returned by ${activeSummaryModel}. Try selecting a different Summary Model in Models.`
+          );
+        }
+        return cappedSummary;
+      };
+
+      // Mode 1: Initial generation (no saved story yet) or explicit Force Regenerate
+      if (!existing || options.forceRegenerate) {
+        setLibraryGeneratingLabel(
+          options.forceRegenerate ? 'Regenerating full story...' : 'Generating story...'
+        );
+        const leanTranscript = formatStoryTranscriptMarkdown({
+          character: targetChar,
+          persona: charPersona,
+          chatStyleLabel,
+          settingName: resolvedSetting.name,
+          settingDescription: resolvedSetting.description,
+          messages: charMessages,
+          includeExportMeta: false,
+        });
+        const rawResponse = await callStoryModel('initial', leanTranscript);
+        const parsed = parseStoryEnvelopeResponse(rawResponse, targetChar.name, {
+          extractTitle: true,
+        });
+        if (!parsed.storyText.trim()) {
+          throw new Error('The model did not return usable story prose.');
+        }
+
+        const now = Date.now();
+        let savedId: number;
+        if (existing?.id !== undefined) {
+          await db.stories.update(existing.id, {
+            characterSlug: charSlug,
+            characterName: targetChar.name,
+            title: parsed.title,
+            storyText: parsed.storyText,
+            summary: parsed.summary,
+            lastMessageCount: transcriptMessageCount,
+            isEdited: false,
+            updatedAt: now,
+          });
+          savedId = existing.id;
+        } else {
+          savedId = (await db.stories.add({
+            chatId: charId,
+            characterSlug: charSlug,
+            title: parsed.title,
+            characterName: targetChar.name,
+            storyText: parsed.storyText,
+            summary: parsed.summary,
+            lastMessageCount: transcriptMessageCount,
+            isEdited: false,
+            updatedAt: now,
+          })) as number;
+        }
+
+        await refreshStoriesState();
+        setSelectedLibraryStoryId(savedId);
+        setLibraryTitleDraft(parsed.title);
+        setLibraryTextDraft(parsed.storyText);
+        const msg = options.forceRegenerate
+          ? `Regenerated "${parsed.title}" in Library.`
+          : `Saved "${parsed.title}" to Library.`;
+        setLibraryStatus(msg);
+        showToast(msg);
+        return;
+      }
+
+      const headers = formatStoryTranscriptHeadersOnly({
+        character: targetChar,
+        persona: charPersona,
+        chatStyleLabel,
         settingName: resolvedSetting.name,
         settingDescription: resolvedSetting.description,
-        messages: charMessages,
-        includeExportMeta: false,
       });
 
-      const activeStoryModel = storyModel.trim() || FREE_MODELS[0].id;
-      const storySessionId = getOrCreateCharacterStorySessionId(activeChar.id);
-      const requestConfig = buildStoryOpenRouterRequestConfig({
-        apiKey: cleanApiKey,
-        model: activeStoryModel,
-        sessionId: storySessionId,
-        transcriptMarkdown: leanTranscript,
-        promptCachingEnabled,
-      });
+      // Mode 2: Existing unedited story
+      if (!existing.isEdited) {
+        if (transcriptMessageCount <= existing.lastMessageCount) {
+          const msg =
+            'No new messages since the last story update. Use Regenerate to rewrite from the full transcript.';
+          setLibraryStatus(msg);
+          showToast(msg);
+          return;
+        }
 
-      const response = await fetch(requestConfig.url, requestConfig.init);
-      if (!response.ok) {
-        const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
-        throw new Error(errData.error?.message || `Story generation failed (${response.status}).`);
+        setLibraryGeneratingLabel('Continuing story from new messages...');
+        const newMessages = charMessages.slice(existing.lastMessageCount);
+        const newTranscript = formatStoryTranscriptMessagesOnly({
+          character: targetChar,
+          persona: charPersona,
+          messages: newMessages,
+          includeHistory: false,
+        });
+        const tailParagraphs = getLastParagraphs(existing.storyText, 3);
+        const userContent = [
+          headers,
+          '',
+          '## Rolling Summary So Far',
+          '',
+          existing.summary.trim() || '(No prior summary saved.)',
+          '',
+          '## Final Paragraphs of Existing Story',
+          '',
+          tailParagraphs,
+          '',
+          '## New Transcript Messages',
+          '',
+          newTranscript,
+        ].join('\n');
+
+        const rawResponse = await callStoryModel('continuation', userContent);
+        const parsed = parseStoryEnvelopeResponse(rawResponse, targetChar.name, {
+          extractTitle: false,
+          fallbackSummary: existing.summary,
+        });
+        if (!parsed.storyText.trim()) {
+          throw new Error('The model did not return continuation prose.');
+        }
+
+        const combinedStoryText = `${existing.storyText.trimEnd()}\n\n${parsed.storyText.trim()}`;
+        const now = Date.now();
+        await db.stories.update(existing.id!, {
+          characterSlug: charSlug,
+          characterName: targetChar.name,
+          storyText: combinedStoryText,
+          summary: parsed.summary || existing.summary,
+          lastMessageCount: transcriptMessageCount,
+          isEdited: false,
+          updatedAt: now,
+        });
+
+        await refreshStoriesState();
+        setSelectedLibraryStoryId(existing.id!);
+        setLibraryTitleDraft(existing.title);
+        setLibraryTextDraft(combinedStoryText);
+        const msg = `Continued "${existing.title}" with ${newMessages.length} new message${newMessages.length === 1 ? '' : 's'}.`;
+        setLibraryStatus(msg);
+        showToast(msg);
+        return;
       }
 
-      const data = (await response.json()) as OpenRouterChatCompletionResponse;
-      const choice = data.choices?.[0];
-      const rawStory = typeof choice?.message?.content === 'string' ? choice.message.content : '';
-      const cleanedStory = rawStory.replace(/\r\n/g, '\n').trim();
+      // Mode 3: Existing edited story
+      const newMessages = charMessages.slice(existing.lastMessageCount);
+      const hasNewMessages = newMessages.length > 0;
+      const newTranscript = hasNewMessages
+        ? formatStoryTranscriptMessagesOnly({
+            character: targetChar,
+            persona: charPersona,
+            messages: newMessages,
+            includeHistory: false,
+          })
+        : '';
 
-      if (!cleanedStory) {
-        const reasonHint =
-          choice?.finish_reason === 'length'
-            ? ' The model hit its token limit before writing output.'
-            : ' The model returned an empty response.';
-        throw new Error(
-          `No story text returned by ${activeStoryModel}.${reasonHint} Try selecting a different Story Creation Model in Models.`
+      if (existing.storyText.length <= STORY_EDITED_SUMMARIZE_THRESHOLD) {
+        setLibraryGeneratingLabel(
+          hasNewMessages
+            ? 'Continuing from edited story...'
+            : 'Refreshing edited story summary...'
         );
+        const userParts = [
+          headers,
+          '',
+          '## Edited Story (Canon)',
+          '',
+          existing.storyText.trim(),
+        ];
+        if (newTranscript) {
+          userParts.push('', '## New Transcript Messages', '', newTranscript);
+        }
+
+        const rawResponse = await callStoryModel('edited-refresh', userParts.join('\n'));
+        const parsed = parseStoryEnvelopeResponse(rawResponse, targetChar.name, {
+          extractTitle: true,
+          fallbackSummary: existing.summary,
+        });
+        if (!parsed.storyText.trim()) {
+          throw new Error('The model did not return updated story prose.');
+        }
+
+        const defaultFallbackTitle = `${targetChar.name.trim() || 'Untitled'} — Story`;
+        const nextTitle =
+          parsed.title && parsed.title !== defaultFallbackTitle
+            ? parsed.title
+            : existing.title;
+        const now = Date.now();
+        await db.stories.update(existing.id!, {
+          characterSlug: charSlug,
+          characterName: targetChar.name,
+          title: nextTitle,
+          storyText: parsed.storyText,
+          summary: parsed.summary || existing.summary,
+          lastMessageCount: transcriptMessageCount,
+          isEdited: false,
+          updatedAt: now,
+        });
+
+        await refreshStoriesState();
+        setSelectedLibraryStoryId(existing.id!);
+        setLibraryTitleDraft(nextTitle);
+        setLibraryTextDraft(parsed.storyText);
+        const msg = hasNewMessages
+          ? `Continued edited story "${nextTitle}" and refreshed summary.`
+          : `Refreshed "${nextTitle}" and synced summary.`;
+        setLibraryStatus(msg);
+        showToast(msg);
+        return;
       }
 
-      const safeName = sanitizeExportFilename(activeChar.name);
-      const dateStamp = new Date().toISOString().slice(0, 10);
-      const filename = `${safeName}-story-${dateStamp}.txt`;
-      downloadFileContent(`${cleanedStory}\n`, filename, 'text/plain;charset=utf-8');
+      // Mode 3b: Long edited story (> 15,000 chars) -> summarize via summaryModel first
+      setLibraryGeneratingLabel('Summarizing edited story...');
+      const freshSummary = await callSummaryModel(existing.storyText);
 
-      const successMsg = `Generated story for ${activeChar.name} and downloaded ${filename}.`;
-      setExportImportFeedback({ kind: 'success', message: successMsg });
-      showToast(successMsg);
+      if (!hasNewMessages) {
+        const now = Date.now();
+        await db.stories.update(existing.id!, {
+          characterSlug: charSlug,
+          characterName: targetChar.name,
+          summary: freshSummary,
+          lastMessageCount: transcriptMessageCount,
+          isEdited: false,
+          updatedAt: now,
+        });
+        await refreshStoriesState();
+        setSelectedLibraryStoryId(existing.id!);
+        setLibraryTitleDraft(existing.title);
+        setLibraryTextDraft(existing.storyText);
+        const msg = `Summarized edited story "${existing.title}" and synced it for future continuations.`;
+        setLibraryStatus(msg);
+        showToast(msg);
+        return;
+      }
+
+      setLibraryGeneratingLabel('Continuing story from summary...');
+      const tailParagraphs = getLastParagraphs(existing.storyText, 3);
+      const userContent = [
+        headers,
+        '',
+        '## Rolling Summary So Far',
+        '',
+        freshSummary,
+        '',
+        '## Final Paragraphs of Existing Story',
+        '',
+        tailParagraphs,
+        '',
+        '## New Transcript Messages',
+        '',
+        newTranscript,
+      ].join('\n');
+
+      const rawResponse = await callStoryModel('continuation', userContent);
+      const parsed = parseStoryEnvelopeResponse(rawResponse, targetChar.name, {
+        extractTitle: false,
+        fallbackSummary: freshSummary,
+      });
+      if (!parsed.storyText.trim()) {
+        throw new Error('The model did not return continuation prose.');
+      }
+
+      const combinedStoryText = `${existing.storyText.trimEnd()}\n\n${parsed.storyText.trim()}`;
+      const now = Date.now();
+      await db.stories.update(existing.id!, {
+        characterSlug: charSlug,
+        characterName: targetChar.name,
+        storyText: combinedStoryText,
+        summary: parsed.summary || freshSummary,
+        lastMessageCount: transcriptMessageCount,
+        isEdited: false,
+        updatedAt: now,
+      });
+
+      await refreshStoriesState();
+      setSelectedLibraryStoryId(existing.id!);
+      setLibraryTitleDraft(existing.title);
+      setLibraryTextDraft(combinedStoryText);
+      const msg = `Summarized edited story and continued "${existing.title}" with ${newMessages.length} new message${newMessages.length === 1 ? '' : 's'}.`;
+      setLibraryStatus(msg);
+      showToast(msg);
     } catch (err: any) {
       const errMsg = err?.message || 'Failed to generate story.';
-      setExportImportFeedback({ kind: 'error', message: errMsg });
+      setLibraryError(errMsg);
       showToast(errMsg);
     } finally {
       setIsGeneratingStory(false);
+      setLibraryGeneratingLabel('');
+      refreshLibraryChatStats().catch(() => {});
     }
   };
 
@@ -4013,6 +4573,7 @@ export default function App() {
       await db.characters.clear();
       await db.customModels.clear();
       await db.personas.clear();
+      await db.stories.clear();
 
       for (const key of Object.keys(localStorage)) {
         if (
@@ -4176,8 +4737,9 @@ export default function App() {
         }
       }
 
-      if (data.summaryModel) {
-        const rawImportedSummaryModel = String(data.summaryModel).trim();
+      const rawImportedSummaryCandidate = data.summaryModel ?? data.journalSummaryModel;
+      if (rawImportedSummaryCandidate) {
+        const rawImportedSummaryModel = String(rawImportedSummaryCandidate).trim();
         const importedSummaryModel = rawImportedSummaryModel
           ? migrateRemovedModelId(rawImportedSummaryModel)
           : '';
@@ -4185,13 +4747,15 @@ export default function App() {
         if (importedSummaryModel) setSummaryModel(importedSummaryModel);
       }
 
-      if (data.storyModel) {
-        const rawImportedStoryModel = String(data.storyModel).trim();
+      const rawImportedStoryCandidate =
+        data.storyGenerationModel ?? data.storyModel ?? data.storyCreationModel;
+      if (rawImportedStoryCandidate) {
+        const rawImportedStoryModel = String(rawImportedStoryCandidate).trim();
         const importedStoryModel = rawImportedStoryModel
           ? migrateRemovedModelId(rawImportedStoryModel)
           : '';
         await ensureModelAvailable(importedStoryModel);
-        if (importedStoryModel) setStoryModel(importedStoryModel);
+        if (importedStoryModel) setStoryGenerationModel(importedStoryModel);
       }
 
       const charIdMap = new Map<number, number>();
@@ -4330,6 +4894,54 @@ export default function App() {
           await db.characters.update(meta.newId, { journalLastMessageId: remappedLastId });
         }
       }
+
+      if (Array.isArray(data.stories)) {
+        for (const rawStory of data.stories) {
+          if (!rawStory || typeof rawStory !== 'object') continue;
+          const mappedChatId =
+            typeof rawStory.chatId === 'number'
+              ? (charIdMap.get(rawStory.chatId) ?? fallbackCharId)
+              : fallbackCharId;
+          const rawImportedStoryText =
+            typeof rawStory.storyText === 'string' ? rawStory.storyText : '';
+          const rawImportedSummary =
+            typeof rawStory.summary === 'string' ? rawStory.summary : '';
+          const sanitizedImported = sanitizeStoredStoryFields(
+            rawImportedStoryText,
+            rawImportedSummary
+          );
+          if (mappedChatId === undefined || !sanitizedImported.storyText) continue;
+          const characterName =
+            typeof rawStory.characterName === 'string' && rawStory.characterName.trim()
+              ? rawStory.characterName.trim()
+              : 'Character';
+          await db.stories.add({
+            chatId: mappedChatId,
+            characterSlug:
+              typeof rawStory.characterSlug === 'string' && rawStory.characterSlug.trim()
+                ? sanitizeExportFilename(rawStory.characterSlug)
+                : sanitizeExportFilename(characterName),
+            title:
+              typeof rawStory.title === 'string' && rawStory.title.trim()
+                ? rawStory.title.trim()
+                : `${characterName} — Story`,
+            characterName,
+            storyText: sanitizedImported.storyText,
+            summary: sanitizedImported.summary,
+            lastMessageCount:
+              typeof rawStory.lastMessageCount === 'number' &&
+              Number.isFinite(rawStory.lastMessageCount)
+                ? rawStory.lastMessageCount
+                : 0,
+            isEdited: Boolean(rawStory.isEdited),
+            updatedAt:
+              typeof rawStory.updatedAt === 'number' && Number.isFinite(rawStory.updatedAt)
+                ? rawStory.updatedAt
+                : Date.now(),
+          });
+        }
+      }
+      await refreshStoriesState().catch(() => {});
 
       setEditingMessageId(null);
       setEditingMessageDraft('');
@@ -4826,6 +5438,17 @@ export default function App() {
                     <span>Journal</span>
                     <span className="text-xs text-dc-gold/80">
                       {currentEffectiveJournal ? 'Active' : 'Empty'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={openLibraryModal}
+                    className="w-full text-left px-4 py-2.5 hover:bg-dc-burgundy/45 text-dc-ink flex items-center justify-between transition-colors"
+                  >
+                    <span>Library</span>
+                    <span className="text-xs text-dc-gold/80">
+                      {savedStories.length > 0 ? savedStories.length : 'Empty'}
                     </span>
                   </button>
 
@@ -6834,10 +7457,11 @@ export default function App() {
             {/* Summary / Journal Model Selector Card */}
             <div className="dc-card p-4 space-y-3">
               <div>
-                <h3 className="text-sm font-semibold text-dc-gold">Journal Summary Model</h3>
+                <h3 className="text-sm font-semibold text-dc-gold">Summary Model</h3>
                 <p className="text-xs text-dc-ink/75 mt-1">
-                  Choose which model builds and updates the Journal. Use a fast free model
-                  here while keeping your uncensored or paid model for main chat turns.
+                  Choose which model builds and updates the Journal and summarizes edited stories
+                  before continuation. Use a fast free model here while keeping your uncensored or
+                  paid model for main chat turns.
                 </p>
               </div>
               <select
@@ -7087,7 +7711,7 @@ export default function App() {
                   const restoreSettingsOnlyDefaults = async (): Promise<SettingPreset[]> => {
                     setStyleConfigs(buildDefaultStyleConfigs(FREE_MODELS[0].id));
                     setSummaryModel(FREE_MODELS[0].id);
-                    setStoryModel(FREE_MODELS[0].id);
+                    setStoryGenerationModel(FREE_MODELS[0].id);
                     setContextWindowSize(12);
                     setAutoJournalEnabled(true);
                     setSuggestionsEnabled(true);
@@ -7294,7 +7918,7 @@ export default function App() {
               )}
             </div>
 
-            {/* 3. Model Dropdowns (Chat Style Models & Journal Summary Model) */}
+            {/* 3. Model Dropdowns (Chat Style Models, Summary Model & Story Generation Model) */}
             <div className="space-y-3 pt-3 border-t border-dc-burgundy/70">
               <div className="text-xs font-semibold text-dc-gold">Chat Style Models</div>
               {CHAT_STYLE_IDS.map((styleId) => {
@@ -7350,10 +7974,10 @@ export default function App() {
                 );
               })}
 
-              {/* Journal Summary Model Selector */}
+              {/* Summary Model Selector */}
               <div className="pt-2 border-t border-dc-burgundy/60">
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs text-dc-gold">Journal Summary Model</label>
+                  <label className="text-xs text-dc-gold">Summary Model</label>
                   {selectedCustomSummaryModel && (
                     <button
                       type="button"
@@ -7388,14 +8012,14 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Story Creation Model Selector */}
+              {/* Story Generation Model Selector */}
               <div className="pt-2 border-t border-dc-burgundy/60">
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs text-dc-gold">Story Creation Model</label>
-                  {selectedCustomStoryModel && (
+                  <label className="text-xs text-dc-gold">Story Generation Model</label>
+                  {selectedCustomStoryGenerationModel && (
                     <button
                       type="button"
-                      onClick={() => handleRemoveCustomModel(selectedCustomStoryModel)}
+                      onClick={() => handleRemoveCustomModel(selectedCustomStoryGenerationModel)}
                       className="text-[11px] text-dc-gold hover:text-white font-medium"
                     >
                       Remove Custom
@@ -7403,8 +8027,8 @@ export default function App() {
                   )}
                 </div>
                 <select
-                  value={storyModel}
-                  onChange={(e) => setStoryModel(e.target.value)}
+                  value={storyGenerationModel}
+                  onChange={(e) => setStoryGenerationModel(e.target.value)}
                   className="dc-input-dark"
                 >
                   <optgroup label="Built-in Free Models">
@@ -7820,7 +8444,7 @@ export default function App() {
                         : 'Select an active character to export their story transcript.'}
                     </p>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       disabled={!activeChar}
@@ -7836,14 +8460,6 @@ export default function App() {
                       className="dc-btn-secondary py-2.5 px-3 text-xs font-semibold"
                     >
                       Export .md
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!activeChar || isGeneratingStory}
-                      onClick={handleGenerateStoryTxt}
-                      className="dc-btn-primary col-span-2 sm:col-span-1 py-2.5 px-3 text-xs"
-                    >
-                      {isGeneratingStory ? 'Generating Story...' : 'Generate Story (.txt)'}
                     </button>
                   </div>
                 </section>
@@ -8191,6 +8807,564 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Library Modal (Local-First Saved Stories & Incremental Generation) */}
+      {isLibraryModalOpen && (() => {
+        const selectedStory =
+          selectedLibraryStoryId !== null
+            ? savedStories.find((s) => s.id === selectedLibraryStoryId) || null
+            : null;
+        const effectiveLibraryChatId =
+          selectedLibraryChatId !== null &&
+          characters.some((c) => c.id === selectedLibraryChatId)
+            ? selectedLibraryChatId
+            : (activeChar?.id ?? characters[0]?.id ?? null);
+        const selectedLibraryChar =
+          effectiveLibraryChatId !== null
+            ? characters.find((c) => c.id === effectiveLibraryChatId) || null
+            : null;
+        const isSelectedLibraryChatActive =
+          selectedLibraryChar?.id !== undefined &&
+          selectedLibraryChar.id === activeChar?.id;
+        const selectedLibraryChatStory =
+          selectedLibraryChar?.id !== undefined
+            ? savedStories.find((s) => s.chatId === selectedLibraryChar.id) || null
+            : null;
+        const selectedLibraryStats =
+          selectedLibraryChar?.id !== undefined
+            ? libraryChatStats[selectedLibraryChar.id]
+            : undefined;
+        const selectedTranscriptCount = selectedLibraryStats
+          ? selectedLibraryStats.count
+          : isSelectedLibraryChatActive
+            ? messages.filter((m) => !m.isHistory).length
+            : 0;
+        const newMessagesForSelected = selectedLibraryChatStory
+          ? Math.max(0, selectedTranscriptCount - selectedLibraryChatStory.lastMessageCount)
+          : selectedTranscriptCount;
+        const selectedStoryCharacter = selectedStory
+          ? characters.find((c) => c.id === selectedStory.chatId) || null
+          : null;
+        const isDraftDirty = selectedStory
+          ? libraryTitleDraft !== selectedStory.title ||
+            libraryTextDraft !== selectedStory.storyText
+          : false;
+        const formatStoryDate = (ts: number) =>
+          new Date(ts).toLocaleDateString(undefined, {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          });
+        const pickerChats = [...characters].sort((a, b) => {
+          const aUpdated =
+            (a.id !== undefined ? libraryChatStats[a.id]?.lastUpdatedAt : null) ??
+            a.createdAt ??
+            0;
+          const bUpdated =
+            (b.id !== undefined ? libraryChatStats[b.id]?.lastUpdatedAt : null) ??
+            b.createdAt ??
+            0;
+          return bUpdated - aUpdated;
+        });
+
+        return (
+          <div className="dc-modal-screen">
+            <div className="dc-modal-header gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {selectedStory && (
+                  <button
+                    type="button"
+                    disabled={isGeneratingStory}
+                    onClick={() => {
+                      setSelectedLibraryStoryId(null);
+                      setLibraryError('');
+                      setLibraryStatus('');
+                    }}
+                    className="dc-btn-ghost px-2.5 py-1.5 text-xs shrink-0"
+                  >
+                    ← Back
+                  </button>
+                )}
+                <h2 className="font-semibold text-base text-dc-gold truncate">
+                  {selectedStory ? 'Story Editor' : 'Library'}
+                </h2>
+                {selectedStory?.isEdited && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded border border-dc-gold/55 bg-dc-gold/15 text-dc-gold uppercase tracking-wide font-semibold shrink-0">
+                    Edited
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLibraryChatPickerOpen(false);
+                  setIsLibraryModalOpen(false);
+                }}
+                className="dc-modal-close-btn"
+              >
+                Done
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 max-w-3xl w-full mx-auto space-y-4">
+              {libraryError && (
+                <div className="px-3.5 py-2.5 rounded-xl border border-dc-crimson bg-dc-crimson/20 text-xs text-dc-ink flex items-center justify-between gap-2">
+                  <span className="leading-relaxed">{libraryError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryError('')}
+                    className="text-dc-gold hover:text-white shrink-0 font-semibold"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {libraryStatus && !libraryError && (
+                <div className="px-3.5 py-2.5 rounded-xl border border-dc-gold/40 bg-dc-surface text-xs text-dc-gold flex items-center justify-between gap-2">
+                  <span className="leading-relaxed">{libraryStatus}</span>
+                  <button
+                    type="button"
+                    onClick={() => setLibraryStatus('')}
+                    className="text-dc-ink/70 hover:text-dc-gold shrink-0"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {!selectedStory ? (
+                <>
+                  {/* Selected Chat Generation Card */}
+                  <section className="dc-card p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-semibold text-dc-gold truncate">
+                            {selectedLibraryChar
+                              ? isSelectedLibraryChatActive
+                                ? `Active Chat: ${selectedLibraryChar.name}`
+                                : `Selected Chat: ${selectedLibraryChar.name}`
+                              : 'Active Chat'}
+                          </h3>
+                          {selectedLibraryChar && !isSelectedLibraryChatActive && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border border-dc-burgundy bg-dc-bg text-dc-ink/80 shrink-0">
+                              Different from open chat
+                            </span>
+                          )}
+                          {selectedLibraryChatStory?.isEdited && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border border-dc-gold/55 bg-dc-gold/15 text-dc-gold uppercase tracking-wide font-semibold shrink-0">
+                              Edited
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-dc-ink/75 mt-1 leading-relaxed">
+                          {!selectedLibraryChar
+                            ? 'Select a character chat to generate or continue a story.'
+                            : !selectedLibraryChatStory
+                              ? `${selectedTranscriptCount} transcript message${selectedTranscriptCount === 1 ? '' : 's'}. No saved story yet.`
+                              : selectedLibraryChatStory.isEdited
+                                ? selectedLibraryChatStory.storyText.length >
+                                  STORY_EDITED_SUMMARIZE_THRESHOLD
+                                  ? `${selectedTranscriptCount} transcript message${selectedTranscriptCount === 1 ? '' : 's'}. Edited story exceeds ${STORY_EDITED_SUMMARIZE_THRESHOLD.toLocaleString()} chars — will summarize with ${getModelDisplayName(summaryModel, customModels)} before continuing.`
+                                  : `${selectedTranscriptCount} transcript message${selectedTranscriptCount === 1 ? '' : 's'}. Edited story saved locally — continue/refresh will preserve your edits and refresh the rolling summary.`
+                                : newMessagesForSelected > 0
+                                  ? `${selectedTranscriptCount} transcript message${selectedTranscriptCount === 1 ? '' : 's'} (${newMessagesForSelected} new) ready to continue "${selectedLibraryChatStory.title}".`
+                                  : `${selectedTranscriptCount} transcript message${selectedTranscriptCount === 1 ? '' : 's'}. Up to date with "${selectedLibraryChatStory.title}".`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={characters.length === 0 || isGeneratingStory}
+                        onClick={openLibraryChatPicker}
+                        className="dc-modal-close-btn disabled:opacity-45"
+                      >
+                        Choose Chat
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!selectedLibraryChar || isGeneratingStory}
+                        onClick={() =>
+                          selectedLibraryChar && generateOrContinueStory(selectedLibraryChar)
+                        }
+                        className="dc-btn-primary px-4 py-2 text-xs"
+                      >
+                        {isGeneratingStory
+                          ? libraryGeneratingLabel || 'Generating...'
+                          : !selectedLibraryChatStory
+                            ? 'Generate Story'
+                            : selectedLibraryChatStory.isEdited
+                              ? 'Continue / Refresh Story'
+                              : newMessagesForSelected > 0
+                                ? `Continue Story (+${newMessagesForSelected})`
+                                : 'Continue Story'}
+                      </button>
+
+                      {selectedLibraryChatStory && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isGeneratingStory}
+                            onClick={() => openLibraryStory(selectedLibraryChatStory)}
+                            className="dc-btn-secondary px-3.5 py-2 text-xs"
+                          >
+                            Open Story
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!selectedLibraryChar || isGeneratingStory}
+                            onClick={() => {
+                              if (!selectedLibraryChar) return;
+                              setConfirmDialog({
+                                title: 'Regenerate Story',
+                                message: `Rewrite "${selectedLibraryChatStory.title}" from the full transcript? Any manual edits will be replaced.`,
+                                confirmLabel: 'Regenerate',
+                                onConfirm: () =>
+                                  generateOrContinueStory(selectedLibraryChar, {
+                                    forceRegenerate: true,
+                                  }),
+                              });
+                            }}
+                            className="dc-btn-ghost px-3.5 py-2 text-xs"
+                          >
+                            Regenerate
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    <p className="text-[11px] text-dc-ink/55">
+                      Story model:{' '}
+                      <span className="text-dc-gold/85">
+                        {getModelDisplayName(storyGenerationModel, customModels)}
+                      </span>
+                      {' · '}
+                      Summary model:{' '}
+                      <span className="text-dc-gold/85">
+                        {getModelDisplayName(summaryModel, customModels)}
+                      </span>
+                    </p>
+                  </section>
+
+                  {/* Chat Picker Modal (Overlays Library without mutating open chat) */}
+                  {isLibraryChatPickerOpen && (
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label="Choose Chat"
+                      className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+                    >
+                      <div
+                        className="dc-backdrop"
+                        onClick={() => setIsLibraryChatPickerOpen(false)}
+                      />
+                      <div className="relative z-10 w-full max-w-md max-h-[80vh] flex flex-col bg-dc-surface border border-dc-gold/45 rounded-2xl shadow-2xl overflow-hidden">
+                        <div className="px-4 py-3 border-b border-dc-burgundy/80 flex items-center justify-between gap-2 shrink-0">
+                          <h3 className="text-sm font-semibold text-dc-gold">Choose Chat</h3>
+                          <button
+                            type="button"
+                            onClick={() => setIsLibraryChatPickerOpen(false)}
+                            className="dc-modal-close-btn"
+                          >
+                            Close
+                          </button>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                          {pickerChats.length === 0 ? (
+                            <p className="text-xs text-dc-ink/65 text-center py-6">
+                              No chats available yet.
+                            </p>
+                          ) : (
+                            pickerChats.map((char) => {
+                              if (char.id === undefined) return null;
+                              const chatId = char.id;
+                              const stats = libraryChatStats[chatId];
+                              const msgCount =
+                                stats?.count ??
+                                (chatId === activeChar?.id
+                                  ? messages.filter((m) => !m.isHistory).length
+                                  : 0);
+                              const lastUpdated = stats?.lastUpdatedAt ?? char.createdAt ?? null;
+                              const isActive = chatId === activeChar?.id;
+                              const isSelected = chatId === selectedLibraryChar?.id;
+                              const existingStory =
+                                savedStories.find((s) => s.chatId === chatId) || null;
+
+                              return (
+                                <button
+                                  key={chatId}
+                                  type="button"
+                                  onClick={() => handleSelectLibraryChat(chatId)}
+                                  className={`w-full text-left p-3 rounded-xl border transition-colors space-y-1 ${
+                                    isSelected
+                                      ? 'bg-dc-burgundy/40 border-dc-gold'
+                                      : 'bg-dc-bg border-dc-burgundy/75 hover:border-dc-gold/55 hover:bg-dc-burgundy/25'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className="text-sm font-semibold text-dc-gold truncate">
+                                      {char.name}
+                                    </span>
+                                    {isActive && (
+                                      <span className="dc-status-active">Active</span>
+                                    )}
+                                    {existingStory && (
+                                      <span className="dc-status-fresh">Saved Story</span>
+                                    )}
+                                    {existingStory?.isEdited && (
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded border border-dc-gold/55 bg-dc-gold/15 text-dc-gold uppercase tracking-wide font-semibold shrink-0">
+                                        Edited
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs text-dc-ink/70 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <span>
+                                      {msgCount} msg{msgCount === 1 ? '' : 's'}
+                                    </span>
+                                    {lastUpdated && (
+                                      <>
+                                        <span className="text-dc-ink/40">·</span>
+                                        <span>Updated {formatStoryDate(lastUpdated)}</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="px-4 py-2.5 border-t border-dc-burgundy/80 flex justify-end shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setIsLibraryChatPickerOpen(false)}
+                            className="dc-btn-ghost px-3.5 py-1.5 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Saved Stories List */}
+                  <section className="space-y-2.5 pb-6">
+                    <div className="flex items-center justify-between px-0.5">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-dc-gold/85">
+                        Saved Stories ({savedStories.length})
+                      </h3>
+                    </div>
+
+                    {savedStories.length === 0 ? (
+                      <div className="dc-card p-6 text-center space-y-2">
+                        <p className="text-sm font-medium text-dc-ink/85">
+                          Your Library is empty
+                        </p>
+                        <p className="text-xs text-dc-ink/60 leading-relaxed">
+                          Generate a story from your active chat above. Stories stay stored locally
+                          in your browser where you can edit, continue, and export them anytime.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {savedStories.map((story) => (
+                          <div
+                            key={story.id ?? `${story.chatId}-${story.updatedAt}`}
+                            className="dc-card p-4 hover:border-dc-gold/55 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openLibraryStory(story)}
+                              className="text-left flex-1 min-w-0 space-y-1"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-sm font-semibold text-dc-gold truncate">
+                                  {story.title}
+                                </span>
+                                {story.isEdited && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded border border-dc-gold/55 bg-dc-gold/15 text-dc-gold uppercase tracking-wide font-semibold shrink-0">
+                                    Edited
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs text-dc-ink/70 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span>{story.characterName}</span>
+                                <span className="text-dc-ink/40">·</span>
+                                <span>{formatStoryDate(story.updatedAt)}</span>
+                                <span className="text-dc-ink/40">·</span>
+                                <span>{story.storyText.length.toLocaleString()} chars</span>
+                                <span className="text-dc-ink/40">·</span>
+                                <span>
+                                  {story.lastMessageCount} msg{story.lastMessageCount === 1 ? '' : 's'}
+                                </span>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleExportLibraryStoryTxt(story)}
+                                className="dc-btn-secondary px-3 py-1.5 text-xs"
+                              >
+                                Export .txt
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteLibraryStory(story)}
+                                className="dc-btn-ghost px-3 py-1.5 text-xs hover:text-red-300"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </>
+              ) : (
+                /* In-App Story Reader / Auto-Resizing Editor */
+                <div className="space-y-4 pb-8">
+                  <div className="dc-card p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-dc-ink/70">
+                      <span>
+                        <strong className="text-dc-gold">{selectedStory.characterName}</strong>
+                        {' · '}
+                        Updated {formatStoryDate(selectedStory.updatedAt)}
+                        {' · '}
+                        {libraryTextDraft.length.toLocaleString()} chars
+                      </span>
+                      <span>
+                        Synced through {selectedStory.lastMessageCount} message
+                        {selectedStory.lastMessageCount === 1 ? '' : 's'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="library-story-title"
+                        className="block text-[11px] font-semibold uppercase tracking-wide text-dc-gold/80"
+                      >
+                        Title
+                      </label>
+                      <input
+                        id="library-story-title"
+                        type="text"
+                        value={libraryTitleDraft}
+                        onChange={(e) => setLibraryTitleDraft(e.target.value)}
+                        className="dc-input-dark font-semibold text-dc-gold"
+                        placeholder="Story title"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={!isDraftDirty || isGeneratingStory}
+                        onClick={handleSaveLibraryStory}
+                        className="dc-btn-primary px-4 py-2 text-xs"
+                      >
+                        {isDraftDirty ? 'Save' : 'Saved'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleExportLibraryStoryTxt({
+                            ...selectedStory,
+                            title: libraryTitleDraft,
+                            storyText: libraryTextDraft,
+                          })
+                        }
+                        className="dc-btn-secondary px-3.5 py-2 text-xs"
+                      >
+                        Export .txt
+                      </button>
+
+                      {selectedStoryCharacter && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isGeneratingStory || isDraftDirty}
+                            onClick={() => generateOrContinueStory(selectedStoryCharacter)}
+                            className="dc-btn-secondary px-3.5 py-2 text-xs"
+                            title={
+                              isDraftDirty
+                                ? 'Save your edits before continuing the story'
+                                : undefined
+                            }
+                          >
+                            {isGeneratingStory
+                              ? libraryGeneratingLabel || 'Generating...'
+                              : selectedStory.isEdited
+                                ? 'Continue / Refresh'
+                                : 'Continue Story'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isGeneratingStory}
+                            onClick={() =>
+                              setConfirmDialog({
+                                title: 'Regenerate Story',
+                                message: `Rewrite "${selectedStory.title}" from the full transcript? Any manual edits will be replaced.`,
+                                confirmLabel: 'Regenerate',
+                                onConfirm: () =>
+                                  generateOrContinueStory(selectedStoryCharacter, {
+                                    forceRegenerate: true,
+                                  }),
+                              })
+                            }
+                            className="dc-btn-ghost px-3.5 py-2 text-xs"
+                          >
+                            Regenerate
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isGeneratingStory}
+                        onClick={() => handleDeleteLibraryStory(selectedStory)}
+                        className="dc-btn-ghost px-3.5 py-2 text-xs ml-auto hover:text-red-300"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="dc-card p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label
+                        htmlFor="library-story-body"
+                        className="text-[11px] font-semibold uppercase tracking-wide text-dc-gold/80"
+                      >
+                        Story
+                      </label>
+                      {isDraftDirty && (
+                        <span className="text-[11px] text-dc-gold">Unsaved changes</span>
+                      )}
+                    </div>
+                    <AutoResizeTextarea
+                      id="library-story-body"
+                      value={libraryTextDraft}
+                      onChange={(e) => setLibraryTextDraft(e.target.value)}
+                      rows={12}
+                      className="dc-input-dark dc-textarea-autoresize font-serif text-base sm:text-[15.5px] leading-[1.72] text-dc-ink"
+                      placeholder="Write or edit your story here..."
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Non-Blocking Toast Notification */}
       {toastMessage && (
         <div

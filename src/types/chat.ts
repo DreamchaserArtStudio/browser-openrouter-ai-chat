@@ -104,6 +104,19 @@ export interface CustomModel {
   createdAt: number;
 }
 
+export interface SavedStory {
+  id?: number;
+  chatId: number;
+  characterSlug: string;
+  title: string;
+  characterName: string;
+  storyText: string;
+  summary: string;
+  lastMessageCount: number;
+  isEdited: boolean;
+  updatedAt: number;
+}
+
 export type FailedTurnState =
   | {
       kind: 'normal';
