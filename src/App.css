@@ -153,4 +153,23 @@
   .dc-toast {
     @apply w-full px-3.5 py-2.5 rounded-xl bg-dc-surface/95 border border-dc-gold/60 text-dc-gold shadow-2xl backdrop-blur-xs flex items-center justify-between gap-3 text-xs font-medium;
   }
+
+  /* Modal Scroll Containers (Hide scrollbar on mobile & tablet, preserve touch scrolling) */
+  .dc-modal-scroll {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+  }
+
+  @media (max-width: 1023px) {
+    .dc-modal-scroll {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+
+    .dc-modal-scroll::-webkit-scrollbar {
+      display: none;
+    }
+  }
 }

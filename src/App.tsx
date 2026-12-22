@@ -1561,7 +1561,7 @@ export default function App() {
     };
   }, []);
 
-  // Refresh character message counts when drawer opens; reset search when closed
+  // Refresh character message counts when Characters modal opens; reset search when closed
   useEffect(() => {
     if (isDrawerOpen) {
       db.messages
@@ -1574,10 +1574,19 @@ export default function App() {
           setCharMessageCounts(counts);
         })
         .catch(() => {});
+
+      const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && !isCharModalOpen && !confirmDialog) {
+          e.preventDefault();
+          setIsDrawerOpen(false);
+        }
+      };
+      window.addEventListener('keydown', handleKeyDown);
+      return () => window.removeEventListener('keydown', handleKeyDown);
     } else {
       setCharSearchQuery('');
     }
-  }, [isDrawerOpen]);
+  }, [isDrawerOpen, isCharModalOpen, confirmDialog]);
 
   // Cleanup copy & jump-highlight timeouts on unmount
   useEffect(() => {
@@ -6286,64 +6295,74 @@ export default function App() {
         </div>
       </form>
 
-      {/* Slide-Over Character Drawer */}
+      {/* Centered Characters Modal */}
       {isDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Characters"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        >
           <div
             className="dc-backdrop"
             onClick={() => setIsDrawerOpen(false)}
           />
-          <aside className="relative w-80 max-w-[85vw] bg-dc-surface border-r border-dc-gold/35 h-full flex flex-col z-10 shadow-2xl">
-            <div className="p-4 border-b border-dc-burgundy/80 flex items-center justify-between">
-              <h2 className="font-semibold text-sm text-dc-gold uppercase tracking-wider">
-                Characters
-              </h2>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={openNewCharacterModal}
-                  className="dc-btn-primary px-2.5 py-1 text-xs font-medium rounded-lg"
-                >
-                  + New
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsDrawerOpen(false)}
-                  className="p-1 text-dc-gold/75 hover:text-white"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-
-            {/* Search Input */}
-            <div className="px-2.5 pt-2.5 pb-1.5 border-b border-dc-burgundy/50">
-              <div className="relative flex items-center">
-                <input
-                  type="text"
-                  value={charSearchQuery}
-                  onChange={(e) => setCharSearchQuery(e.target.value)}
-                  placeholder="Search characters..."
-                  aria-label="Search characters"
-                  className="w-full pl-3 pr-8 py-2 bg-dc-bg border border-dc-burgundy focus:border-dc-gold rounded-xl text-xs text-white placeholder-dc-ink/45 focus:outline-none"
-                />
-                {charSearchQuery && (
+          <div className="relative z-10 w-[92vw] max-w-md max-h-[85vh] bg-dc-surface border border-dc-gold/40 rounded-2xl flex flex-col shadow-2xl overflow-hidden">
+            {/* Sticky Header & Search */}
+            <div className="shrink-0 bg-dc-surface border-b border-dc-burgundy/80">
+              <div className="px-4 py-3.5 flex items-center justify-between gap-2">
+                <h2 className="font-semibold text-sm text-dc-gold uppercase tracking-wider">
+                  Characters
+                </h2>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setCharSearchQuery('')}
-                    aria-label="Clear search"
-                    title="Clear search"
-                    className="absolute right-2 p-1 text-dc-gold/75 hover:text-white text-xs"
+                    onClick={openNewCharacterModal}
+                    className="dc-btn-primary px-3 py-1.5 text-xs font-medium rounded-lg"
                   >
-                    ✕
+                    + New
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setIsDrawerOpen(false)}
+                    aria-label="Close Characters"
+                    title="Close"
+                    className="w-8 h-8 flex items-center justify-center rounded-lg text-dc-gold/80 hover:text-white hover:bg-dc-burgundy/45 text-base transition-colors"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-3 pb-3">
+                <div className="relative flex items-center">
+                  <input
+                    type="text"
+                    value={charSearchQuery}
+                    onChange={(e) => setCharSearchQuery(e.target.value)}
+                    placeholder="Search characters..."
+                    aria-label="Search characters"
+                    className="w-full pl-3 pr-8 py-2 bg-dc-bg border border-dc-burgundy focus:border-dc-gold rounded-xl text-xs text-white placeholder-dc-ink/45 focus:outline-none"
+                  />
+                  {charSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setCharSearchQuery('')}
+                      aria-label="Clear search"
+                      title="Clear search"
+                      className="absolute right-2 p-1 text-dc-gold/75 hover:text-white text-xs"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+            {/* Scrollable Character Card List */}
+            <div className="flex-1 min-h-0 rounded-b-2xl dc-modal-scroll px-3 pt-3 pb-3.5 space-y-2.5">
               {filteredCharacters.length === 0 ? (
-                <div className="px-3 py-6 text-center space-y-2">
+                <div className="px-3 py-8 text-center space-y-2">
                   <p className="text-xs text-dc-ink/70">
                     No characters match &quot;{charSearchQuery.trim()}&quot;.
                   </p>
@@ -6381,72 +6400,79 @@ export default function App() {
                   return (
                     <div
                       key={char.id}
-                      className={`group flex items-center justify-between p-3 rounded-xl border transition-colors ${
+                      className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border transition-colors ${
                         isSelected
-                          ? 'bg-dc-burgundy/45 border-dc-gold/70 text-white'
-                          : 'bg-dc-bg/75 border-dc-burgundy/50 hover:border-dc-gold/40 text-dc-ink'
+                          ? 'bg-dc-burgundy/45 border-dc-gold/75 text-white'
+                          : 'bg-dc-bg/80 border-dc-burgundy/55 hover:border-dc-gold/40 text-dc-ink'
                       }`}
                     >
+                      {/* Left Column: 3-Line Card Text */}
                       <button
                         type="button"
                         onClick={() => {
                           if (char.id !== undefined) setActiveCharId(char.id);
                           setIsDrawerOpen(false);
                         }}
-                        className="flex-1 text-left min-w-0 pr-2"
+                        className="flex-1 text-left min-w-0 space-y-1.5"
                       >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-medium text-sm truncate text-white">{char.name}</span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-semibold text-sm truncate text-white">
+                            {char.name}
+                          </span>
                           <span className="px-1.5 py-0.5 rounded bg-dc-surface border border-dc-gold/30 text-[10px] font-medium text-dc-gold shrink-0">
                             {charStyleLabel}
                           </span>
                         </div>
-                        <div className="text-xs text-dc-gold/75 truncate mt-0.5">
-                          {char.gender}
-                          {charPersonaName ? ` • w/ ${charPersonaName}` : ''} • {char.personality}
+                        <div className="text-xs text-dc-ink/75 truncate">
+                          {charPersonaName || 'No persona'}
                         </div>
-                        <div className="mt-1.5 flex items-center gap-1.5">
+                        <div className="flex items-center">
                           <span className={isActiveStory ? 'dc-status-active' : 'dc-status-fresh'}>
                             {statusLabel}
                           </span>
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => duplicateCharacterFreshSetup(char)}
-                          title="Duplicate character (fresh setup)"
-                          aria-label={`Duplicate ${char.name}`}
-                          className="p-1.5 text-dc-gold/80 hover:text-white rounded-lg hover:bg-dc-burgundy/60 text-xs"
-                        >
-                          ⧉
-                        </button>
+                      {/* Right Column: Large Edit Button + Spaced Secondary Controls */}
+                      <div className="flex flex-col items-end gap-2 shrink-0">
                         <button
                           type="button"
                           onClick={() => openEditCharacterModal(char)}
                           title="Edit character sheet"
-                          className="p-1.5 text-dc-gold/80 hover:text-white rounded-lg hover:bg-dc-burgundy/60 text-xs"
+                          aria-label={`Edit ${char.name}`}
+                          className="w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-dc-gold/60 bg-dc-gold/10 hover:bg-dc-gold/25 text-dc-gold hover:text-white text-lg transition-colors"
                         >
                           ✎
                         </button>
-                        {characters.length > 1 && char.id !== undefined && (
+                        <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => handleDeleteCharacter(char.id!)}
-                            title="Delete character"
-                            className="p-1.5 text-dc-ink/50 hover:text-dc-gold rounded-lg hover:bg-dc-burgundy/60 text-xs"
+                            onClick={() => duplicateCharacterFreshSetup(char)}
+                            title="Duplicate character (fresh setup)"
+                            aria-label={`Duplicate ${char.name}`}
+                            className="w-7 h-7 flex items-center justify-center rounded-lg border border-dc-burgundy/75 bg-dc-surface hover:bg-dc-burgundy/55 text-dc-gold/75 hover:text-dc-gold text-xs transition-colors"
                           >
-                            ✕
+                            ⎘
                           </button>
-                        )}
+                          {characters.length > 1 && char.id !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCharacter(char.id!)}
+                              title="Delete character"
+                              aria-label={`Delete ${char.name}`}
+                              className="w-7 h-7 flex items-center justify-center rounded-lg border border-dc-burgundy/75 bg-dc-surface hover:bg-dc-crimson/40 text-dc-ink/60 hover:text-dc-gold text-sm leading-none transition-colors"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
                 })
               )}
             </div>
-          </aside>
+          </div>
         </div>
       )}
 
