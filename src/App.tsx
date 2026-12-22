@@ -33,6 +33,7 @@ import {
   buildJournalOpenRouterRequestConfig,
   buildJournalSystemInstruction,
   buildJournalUserPrompt,
+  buildStoryOpenRouterRequestConfig,
   downloadFileContent,
   fetchDefaultSettingPresetsFromConfig,
   finalizeJournalText,
@@ -45,6 +46,7 @@ import {
   getModelDisplayName,
   getOrCreateCharacterJournalSessionId,
   getOrCreateCharacterSessionId,
+  getOrCreateCharacterStorySessionId,
   hasRealStoryJournal,
   isFreeModelId,
   migrateRemovedModelId,
@@ -883,6 +885,9 @@ export default function App() {
   const [summaryModel, setSummaryModel] = useState(() =>
     migrateRemovedModelId(localStorage.getItem('dc_summary_model'))
   );
+  const [storyModel, setStoryModel] = useState(() =>
+    migrateRemovedModelId(localStorage.getItem('dc_story_model'))
+  );
   const [suggestionsEnabled, setSuggestionsEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem('dc_suggestions_enabled');
     return saved === null ? true : saved === 'true';
@@ -988,6 +993,7 @@ export default function App() {
   const [importMode, setImportMode] = useState<ImportMode>('full-backup');
   const [selectedImportCharIndexes, setSelectedImportCharIndexes] = useState<number[]>([]);
   const [isImporting, setIsImporting] = useState(false);
+  const [isGeneratingStory, setIsGeneratingStory] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
@@ -1066,6 +1072,8 @@ export default function App() {
     : characters;
   const selectedCustomSummaryModel =
     customModels.find((cm) => cm.slug === summaryModel) || null;
+  const selectedCustomStoryModel =
+    customModels.find((cm) => cm.slug === storyModel) || null;
 
   // Request persistent storage on mount
   useEffect(() => {
@@ -1089,6 +1097,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('dc_summary_model', summaryModel);
   }, [summaryModel]);
+
+  useEffect(() => {
+    localStorage.setItem('dc_story_model', storyModel);
+  }, [storyModel]);
 
   useEffect(() => {
     localStorage.setItem('dc_suggestions_enabled', String(suggestionsEnabled));
@@ -1377,6 +1389,11 @@ export default function App() {
         setSummaryModel(FREE_MODELS[0].id);
       }
 
+      const savedStoryModel = localStorage.getItem('dc_story_model');
+      if (savedStoryModel && !isKnownModel(savedStoryModel)) {
+        setStoryModel(FREE_MODELS[0].id);
+      }
+
       const mergedPresets = await loadDefaultSettingPresets({ replaceExisting: false });
       if (cancelled) return;
 
@@ -1652,6 +1669,10 @@ export default function App() {
 
     if (summaryModel === target.slug) {
       setSummaryModel(FREE_MODELS[0].id);
+    }
+
+    if (storyModel === target.slug) {
+      setStoryModel(FREE_MODELS[0].id);
     }
   };
 
@@ -3483,6 +3504,7 @@ export default function App() {
     await db.characters.delete(charId);
     localStorage.removeItem(`dc_session_id_${charId}`);
     localStorage.removeItem(`dc_journal_session_id_${charId}`);
+    localStorage.removeItem(`dc_story_session_id_${charId}`);
 
     const remaining = await db.characters.orderBy('createdAt').toArray();
     setCharacters(remaining);
@@ -3561,16 +3583,18 @@ export default function App() {
 
       const perCharacterSessionIds: Record<
         number,
-        { chatSessionId?: string; journalSessionId?: string }
+        { chatSessionId?: string; journalSessionId?: string; storySessionId?: string }
       > = {};
       for (const c of allChars) {
         if (c.id === undefined) continue;
         const chatSessionId = localStorage.getItem(`dc_session_id_${c.id}`);
         const journalSessionId = localStorage.getItem(`dc_journal_session_id_${c.id}`);
-        if (chatSessionId || journalSessionId) {
+        const storySessionId = localStorage.getItem(`dc_story_session_id_${c.id}`);
+        if (chatSessionId || journalSessionId || storySessionId) {
           perCharacterSessionIds[c.id] = {
             ...(chatSessionId ? { chatSessionId } : {}),
             ...(journalSessionId ? { journalSessionId } : {}),
+            ...(storySessionId ? { storySessionId } : {}),
           };
         }
       }
@@ -3582,6 +3606,7 @@ export default function App() {
         exportedAt: new Date().toISOString(),
         styleConfigs,
         summaryModel,
+        storyModel,
         suggestionsEnabled,
         contextWindowSize,
         autoJournalEnabled,
@@ -3787,6 +3812,96 @@ export default function App() {
     }
   };
 
+  const handleGenerateStoryTxt = async () => {
+    if (isGeneratingStory) return;
+    if (!activeChar || activeChar.id === undefined) {
+      setExportImportFeedback({
+        kind: 'error',
+        message: 'No active character selected to generate a story.',
+      });
+      return;
+    }
+
+    const cleanApiKey = apiKey.trim();
+    if (!cleanApiKey) {
+      const msg = 'Please enter your OpenRouter API key first (Menu → Models).';
+      setExportImportFeedback({ kind: 'error', message: msg });
+      showToast(msg);
+      return;
+    }
+
+    setIsGeneratingStory(true);
+    setExportImportFeedback(null);
+
+    try {
+      const charMessages = (
+        await db.messages.where('characterId').equals(activeChar.id).sortBy('timestamp')
+      ).filter((m) => !m.isHistory);
+      const historyText = getClampedCharacterHistory(activeChar.history);
+
+      if (!historyText && charMessages.length === 0) {
+        throw new Error('Add some story messages or character history before generating a story.');
+      }
+
+      const resolvedSetting = resolveCharacterSetting(activeChar, customSettingPresets);
+      const leanTranscript = formatStoryTranscriptMarkdown({
+        character: activeChar,
+        persona: activeChatPersona,
+        chatStyleLabel: MODEL_PROMPTS.STYLE_PRESETS[resolveChatStyle(activeChar.chatStyle)].label,
+        settingName: resolvedSetting.name,
+        settingDescription: resolvedSetting.description,
+        messages: charMessages,
+        includeExportMeta: false,
+      });
+
+      const activeStoryModel = storyModel.trim() || FREE_MODELS[0].id;
+      const storySessionId = getOrCreateCharacterStorySessionId(activeChar.id);
+      const requestConfig = buildStoryOpenRouterRequestConfig({
+        apiKey: cleanApiKey,
+        model: activeStoryModel,
+        sessionId: storySessionId,
+        transcriptMarkdown: leanTranscript,
+        promptCachingEnabled,
+      });
+
+      const response = await fetch(requestConfig.url, requestConfig.init);
+      if (!response.ok) {
+        const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
+        throw new Error(errData.error?.message || `Story generation failed (${response.status}).`);
+      }
+
+      const data = (await response.json()) as OpenRouterChatCompletionResponse;
+      const choice = data.choices?.[0];
+      const rawStory = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+      const cleanedStory = rawStory.replace(/\r\n/g, '\n').trim();
+
+      if (!cleanedStory) {
+        const reasonHint =
+          choice?.finish_reason === 'length'
+            ? ' The model hit its token limit before writing output.'
+            : ' The model returned an empty response.';
+        throw new Error(
+          `No story text returned by ${activeStoryModel}.${reasonHint} Try selecting a different Story Creation Model in Models.`
+        );
+      }
+
+      const safeName = sanitizeExportFilename(activeChar.name);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const filename = `${safeName}-story-${dateStamp}.txt`;
+      downloadFileContent(`${cleanedStory}\n`, filename, 'text/plain;charset=utf-8');
+
+      const successMsg = `Generated story for ${activeChar.name} and downloaded ${filename}.`;
+      setExportImportFeedback({ kind: 'success', message: successMsg });
+      showToast(successMsg);
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to generate story.';
+      setExportImportFeedback({ kind: 'error', message: errMsg });
+      showToast(errMsg);
+    } finally {
+      setIsGeneratingStory(false);
+    }
+  };
+
 
   const handleInspectImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -3900,7 +4015,11 @@ export default function App() {
       await db.personas.clear();
 
       for (const key of Object.keys(localStorage)) {
-        if (key.startsWith('dc_session_id_') || key.startsWith('dc_journal_session_id_')) {
+        if (
+          key.startsWith('dc_session_id_') ||
+          key.startsWith('dc_journal_session_id_') ||
+          key.startsWith('dc_story_session_id_')
+        ) {
           localStorage.removeItem(key);
         }
       }
@@ -4066,6 +4185,15 @@ export default function App() {
         if (importedSummaryModel) setSummaryModel(importedSummaryModel);
       }
 
+      if (data.storyModel) {
+        const rawImportedStoryModel = String(data.storyModel).trim();
+        const importedStoryModel = rawImportedStoryModel
+          ? migrateRemovedModelId(rawImportedStoryModel)
+          : '';
+        await ensureModelAvailable(importedStoryModel);
+        if (importedStoryModel) setStoryModel(importedStoryModel);
+      }
+
       const charIdMap = new Map<number, number>();
       const importedCharsMeta: Array<{
         newId: number;
@@ -4144,6 +4272,9 @@ export default function App() {
             }
             if (typeof entry.journalSessionId === 'string' && entry.journalSessionId.trim()) {
               localStorage.setItem(`dc_journal_session_id_${newCharId}`, entry.journalSessionId);
+            }
+            if (typeof entry.storySessionId === 'string' && entry.storySessionId.trim()) {
+              localStorage.setItem(`dc_story_session_id_${newCharId}`, entry.storySessionId);
             }
           }
         }
@@ -6956,6 +7087,7 @@ export default function App() {
                   const restoreSettingsOnlyDefaults = async (): Promise<SettingPreset[]> => {
                     setStyleConfigs(buildDefaultStyleConfigs(FREE_MODELS[0].id));
                     setSummaryModel(FREE_MODELS[0].id);
+                    setStoryModel(FREE_MODELS[0].id);
                     setContextWindowSize(12);
                     setAutoJournalEnabled(true);
                     setSuggestionsEnabled(true);
@@ -7235,6 +7367,44 @@ export default function App() {
                 <select
                   value={summaryModel}
                   onChange={(e) => setSummaryModel(e.target.value)}
+                  className="dc-input-dark"
+                >
+                  <optgroup label="Built-in Free Models">
+                    {FREE_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {customModels.length > 0 && (
+                    <optgroup label="My Custom Models">
+                      {customModels.map((cm) => (
+                        <option key={cm.id ?? cm.slug} value={cm.slug}>
+                          {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+
+              {/* Story Creation Model Selector */}
+              <div className="pt-2 border-t border-dc-burgundy/60">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-dc-gold">Story Creation Model</label>
+                  {selectedCustomStoryModel && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomModel(selectedCustomStoryModel)}
+                      className="text-[11px] text-dc-gold hover:text-white font-medium"
+                    >
+                      Remove Custom
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={storyModel}
+                  onChange={(e) => setStoryModel(e.target.value)}
                   className="dc-input-dark"
                 >
                   <optgroup label="Built-in Free Models">
@@ -7650,7 +7820,7 @@ export default function App() {
                         : 'Select an active character to export their story transcript.'}
                     </p>
                   </div>
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                     <button
                       type="button"
                       disabled={!activeChar}
@@ -7666,6 +7836,14 @@ export default function App() {
                       className="dc-btn-secondary py-2.5 px-3 text-xs font-semibold"
                     >
                       Export .md
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activeChar || isGeneratingStory}
+                      onClick={handleGenerateStoryTxt}
+                      className="dc-btn-primary col-span-2 sm:col-span-1 py-2.5 px-3 text-xs"
+                    >
+                      {isGeneratingStory ? 'Generating Story...' : 'Generate Story (.txt)'}
                     </button>
                   </div>
                 </section>

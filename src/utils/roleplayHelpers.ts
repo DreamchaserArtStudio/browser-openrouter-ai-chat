@@ -356,6 +356,17 @@ export function getOrCreateCharacterJournalSessionId(charId: number): string {
   return created;
 }
 
+export function getOrCreateCharacterStorySessionId(charId: number): string {
+  const storageKey = `dc_story_session_id_${charId}`;
+  const existing = localStorage.getItem(storageKey);
+  if (existing && existing.trim()) {
+    return existing;
+  }
+  const created = `dc-s${charId}-${generateSessionSuffix()}`;
+  localStorage.setItem(storageKey, created);
+  return created;
+}
+
 export async function fetchDefaultSettingPresetsFromConfig(): Promise<SettingPreset[]> {
   try {
     const res = await fetch('./default-setting-presets.json');
@@ -788,6 +799,7 @@ export interface StoryTranscriptExportInput {
   settingDescription?: string;
   messages: ChatMessage[];
   exportedAt?: string;
+  includeExportMeta?: boolean;
 }
 
 function formatBlockquote(text: string): string {
@@ -799,6 +811,7 @@ function formatBlockquote(text: string): string {
 }
 
 export function formatStoryTranscriptMarkdown(input: StoryTranscriptExportInput): string {
+  const includeExportMeta = input.includeExportMeta ?? true;
   const charName = input.character.name.trim() || 'Character';
   const charGender = input.character.gender;
   const charAppearance = (input.character.appearance || '').trim();
@@ -816,16 +829,18 @@ export function formatStoryTranscriptMarkdown(input: StoryTranscriptExportInput)
   const historyText = getClampedCharacterHistory(input.character.history).replace(/\r\n/g, '\n');
   const transcriptMessages = input.messages.filter((m) => !m.isHistory);
 
-  const lines: string[] = [
-    `# ${charName} — Story Transcript`,
-    '',
-    `- **Chat Style:** ${input.chatStyleLabel}`,
-    `- **Exported:** ${exportedDate}`,
-    '',
-    '## World Setting',
-    '',
-    settingName,
-  ];
+  const lines: string[] = [];
+  if (includeExportMeta) {
+    lines.push(
+      `# ${charName} — Story Transcript`,
+      '',
+      `- **Chat Style:** ${input.chatStyleLabel}`,
+      `- **Exported:** ${exportedDate}`,
+      ''
+    );
+  }
+
+  lines.push('## World Setting', '', settingName);
 
   if (settingDescription) {
     lines.push('', settingDescription);
@@ -942,4 +957,75 @@ export function formatStoryTranscriptTxt(input: StoryTranscriptExportInput): str
   }
 
   return lines.join('\n').trimEnd() + '\n';
+}
+
+// --- Story Adaptation Prompt & OpenRouter Request Builder ---
+
+export const STORY_ADAPTATION_SYSTEM_PROMPT = `Adapt the provided transcript into a cohesive short story in **tight third-person limited POV of the AI-controlled character**.
+
+Write in **simple past tense** throughout; use past perfect only when referring to events that occurred before the narrative's starting timeline.
+
+Develop the character’s inner thoughts, emotions, and psychological depth based on their established personality, dialogue, and reactions. Never invent the user's character's thoughts, feelings, motives, or intentions; preserve ambiguity.
+
+Stay faithful to the transcript’s events, characters, and dynamics. Do not invent plot points or change the source’s tone. Preserve its emotional atmosphere, whether light, romantic, dark, or morally complex.
+
+Use polished, engaging prose with natural internal reflection, subtext, and vivid but restrained description. Avoid purple prose, filler, repetitive emotional explanations, and literal thought dumps.
+
+Begin with a short, evocative title. Let the narrative deepen what is already present in the source, without changing what happened.`;
+
+export function buildStoryOpenRouterRequestConfig(params: {
+  apiKey: string;
+  model: string;
+  sessionId: string;
+  transcriptMarkdown: string;
+  promptCachingEnabled: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+}): JournalOpenRouterRequestConfig {
+  const {
+    apiKey,
+    model,
+    sessionId,
+    transcriptMarkdown,
+    promptCachingEnabled,
+    temperature = 0.7,
+    maxTokens,
+    signal,
+  } = params;
+
+  const systemContent: ChatApiContent = promptCachingEnabled
+    ? [
+        {
+          type: 'text',
+          text: STORY_ADAPTATION_SYSTEM_PROMPT,
+          cache_control: { type: 'ephemeral' },
+        },
+      ]
+    : STORY_ADAPTATION_SYSTEM_PROMPT;
+
+  return {
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    init: {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : '',
+        'X-Title': 'Dark Chat',
+      },
+      ...(signal ? { signal } : {}),
+      body: JSON.stringify({
+        model,
+        session_id: sessionId,
+        stream: false,
+        temperature,
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+        messages: [
+          { role: 'system', content: systemContent },
+          { role: 'user', content: transcriptMarkdown },
+        ],
+      }),
+    },
+  };
 }
