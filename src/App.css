@@ -1,6 +1,12 @@
 @reference "./index.css";
 
 @layer base {
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: var(--color-dc-bg);
@@ -74,23 +80,23 @@
 
   /* Chat Bubbles & Literary Prose */
   .dc-bubble-user {
-    @apply max-w-2xl px-4 py-3.5 rounded-2xl rounded-br-sm font-sans bg-gradient-to-br from-dc-crimson to-dc-burgundy text-white border border-dc-gold/30 shadow-md transition-all duration-300;
+    @apply min-w-0 max-w-[min(100%,42rem)] px-4 py-3.5 rounded-2xl rounded-br-sm font-sans bg-gradient-to-br from-dc-crimson to-dc-burgundy text-white border border-dc-gold/30 shadow-md transition-all duration-300;
   }
 
   .dc-bubble-assistant {
-    @apply max-w-2xl px-4 py-3.5 rounded-2xl rounded-bl-sm font-sans bg-dc-surface border border-dc-burgundy/75 text-dc-ink shadow-md transition-all duration-300;
+    @apply min-w-0 max-w-[min(100%,42rem)] px-4 py-3.5 rounded-2xl rounded-bl-sm font-sans bg-dc-surface border border-dc-burgundy/75 text-dc-ink shadow-md transition-all duration-300;
   }
 
   .dc-bubble-thought {
-    @apply max-w-2xl px-4 py-3.5 rounded-2xl rounded-bl-sm font-sans bg-dc-surface border border-dc-gold/50 text-dc-ink shadow-lg transition-all duration-300;
+    @apply min-w-0 max-w-[min(100%,42rem)] px-4 py-3.5 rounded-2xl rounded-bl-sm font-sans bg-dc-surface border border-dc-gold/50 text-dc-ink shadow-lg transition-all duration-300;
   }
 
   .dc-bubble-event {
-    @apply max-w-2xl w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-burgundy/45 via-dc-surface to-dc-surface border border-dc-gold/70 text-dc-ink shadow-lg transition-all duration-300;
+    @apply min-w-0 max-w-[min(100%,42rem)] w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-burgundy/45 via-dc-surface to-dc-surface border border-dc-gold/70 text-dc-ink shadow-lg transition-all duration-300;
   }
 
   .dc-bubble-history {
-    @apply max-w-2xl w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-surface/95 to-dc-bg border border-dc-gold/35 text-dc-ink/90 shadow-md transition-all duration-300;
+    @apply min-w-0 max-w-[min(100%,42rem)] w-full px-4 py-3.5 rounded-2xl font-sans bg-gradient-to-b from-dc-surface/95 to-dc-bg border border-dc-gold/35 text-dc-ink/90 shadow-md transition-all duration-300;
   }
 
   .dc-bubble-highlight {
@@ -99,7 +105,25 @@
   }
 
   .dc-prose {
-    @apply font-serif text-base sm:text-[15.5px] leading-[1.68];
+    @apply min-w-0 max-w-full font-serif text-base sm:text-[15.5px] leading-[1.68] break-words;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .dc-prose pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .dc-prose code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .dc-prose pre code {
+    overflow-wrap: normal;
+    word-break: normal;
+    white-space: pre;
   }
 
   .dc-prose-user-action {

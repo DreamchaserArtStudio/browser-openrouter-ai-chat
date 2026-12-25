@@ -699,9 +699,12 @@ function FormattedRoleplayText({
   const safeParagraphs = paragraphs.length > 0 ? paragraphs : [text];
 
   return (
-    <span className="block space-y-3">
+    <span className="block min-w-0 max-w-full space-y-3">
       {safeParagraphs.map((para, pIdx) => (
-        <span key={pIdx} className="block whitespace-pre-wrap break-words">
+        <span
+          key={pIdx}
+          className="block min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+        >
           <FormattedInlineRoleplaySegments
             text={para}
             isUser={isUser}
@@ -5829,10 +5832,10 @@ export default function App() {
   }, [isJournalModalOpen, activeChar, currentEffectiveJournal, isEditingJournal, journalDraft]);
 
   return (
-    <div className="flex flex-col h-dvh bg-dc-bg text-dc-ink font-sans overflow-hidden selection:bg-dc-crimson selection:text-dc-gold">
+    <div className="flex flex-col w-full max-w-full min-w-0 h-dvh bg-dc-bg text-dc-ink font-sans overflow-hidden overflow-x-clip selection:bg-dc-crimson selection:text-dc-gold">
 
       {/* Top Navigation Bar */}
-      <header className="flex items-center justify-between px-2.5 sm:px-4 py-2 sm:py-2.5 bg-dc-surface border-b border-dc-burgundy/80 shrink-0 z-20 gap-1.5 sm:gap-2">
+      <header className="flex items-center justify-between w-full max-w-full min-w-0 px-2.5 sm:px-4 py-2 sm:py-2.5 bg-dc-surface border-b border-dc-burgundy/80 shrink-0 z-20 gap-1.5 sm:gap-2">
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
           <button
             type="button"
@@ -6015,12 +6018,12 @@ export default function App() {
 
       {/* Error Banner */}
       {error && (
-        <div className="px-4 py-2 bg-dc-burgundy border-b border-dc-crimson text-dc-ink text-xs flex items-center justify-between gap-2 shrink-0">
-          <span>{error}</span>
+        <div className="w-full max-w-full min-w-0 px-4 py-2 bg-dc-burgundy border-b border-dc-crimson text-dc-ink text-xs flex items-center justify-between gap-2 shrink-0">
+          <span className="min-w-0 break-words [overflow-wrap:anywhere]">{error}</span>
           <button
             type="button"
             onClick={() => setError('')}
-            className="text-dc-gold hover:text-white font-bold px-1.5"
+            className="text-dc-gold hover:text-white font-bold px-1.5 shrink-0"
           >
             ✕
           </button>
@@ -6028,14 +6031,14 @@ export default function App() {
       )}
 
       {/* Main Chat Transcript */}
-      <div className="relative flex-1 min-h-0 flex flex-col bg-dc-bg">
+      <div className="relative flex-1 min-h-0 w-full max-w-full min-w-0 flex flex-col bg-dc-bg">
         <main
           ref={transcriptScrollRef}
           onScroll={handleTranscriptScroll}
-          className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-4 space-y-4 bg-dc-bg"
+          className="flex-1 min-h-0 w-full max-w-full min-w-0 overflow-y-auto overflow-x-clip px-3 sm:px-5 py-4 space-y-4 bg-dc-bg"
         >
           {activeCharHistory && (
-            <div className="flex justify-center">
+            <div className="flex justify-center w-full max-w-full min-w-0">
               <div
                 className={`dc-bubble-history ${
                   highlightFirstMessage ? 'dc-bubble-highlight' : ''
@@ -6050,7 +6053,7 @@ export default function App() {
                     .map((p) => p.replace(/^\n+|\n+$/g, ''))
                     .filter((p) => p.length > 0)
                     .map((para, pIdx) => (
-                      <p key={pIdx} className="whitespace-pre-wrap break-words">
+                      <p key={pIdx} className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                         {para}
                       </p>
                     ))}
@@ -6085,7 +6088,7 @@ export default function App() {
 
             if (isEvent) {
               return (
-                <div key={msg.id ?? msgKey} className="flex justify-center">
+                <div key={msg.id ?? msgKey} className="flex justify-center w-full max-w-full min-w-0">
                   <div
                     className={`dc-bubble-event ${
                       isFirstHighlighted
@@ -6093,19 +6096,19 @@ export default function App() {
                         : 'ring-1 ring-dc-crimson/40'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-dc-gold/25">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0 mb-2 pb-1.5 border-b border-dc-gold/25">
+                      <div className="flex items-center gap-1.5 min-w-0 max-w-full">
                         <span className="px-2 py-0.5 rounded-md bg-dc-crimson/80 border border-dc-gold/55 text-[10px] font-bold uppercase tracking-widest text-dc-cream shrink-0 whitespace-nowrap">
                           ⚡ EVENT
                         </span>
                         {activeChar && (
-                          <span className="text-[11px] font-medium text-dc-gold/80 truncate min-w-0">
+                          <span className="text-[11px] font-medium text-dc-gold/80 truncate min-w-0 break-words [overflow-wrap:anywhere]">
                             {activeChar.name}
                           </span>
                         )}
                       </div>
                       {!isEditingThis && (
-                        <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <div className="flex items-center gap-1 shrink-0 ml-auto whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => handleCopyMessageContent(msgKey, msg.content)}
@@ -6217,8 +6220,8 @@ export default function App() {
                           <FormattedRoleplayText text={msg.content} />
                         </div>
                         {msg.model && (
-                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
-                            <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 min-w-0 max-w-full text-[10px] text-dc-ink/50 font-sans">
+                            <span className="font-mono truncate min-w-0 max-w-[220px]" title={msg.model}>
                               {msg.model}
                             </span>
                             <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
@@ -6235,23 +6238,23 @@ export default function App() {
 
             if (isThought) {
               return (
-                <div key={msg.id ?? msgKey} className="flex justify-start">
+                <div key={msg.id ?? msgKey} className="flex justify-start w-full max-w-full min-w-0">
                   <div
                     className={`dc-bubble-thought ${
                       isEditingThis ? 'w-full' : 'w-full sm:w-auto'
                     } ${isFirstHighlighted ? 'dc-bubble-highlight' : ''}`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold min-w-0">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0 mb-2">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold min-w-0 max-w-full">
                         <span className="shrink-0 whitespace-nowrap">✦ INNER THOUGHTS</span>
                         {activeChar && (
-                          <span className="text-dc-gold/70 font-normal truncate min-w-0">
+                          <span className="text-dc-gold/70 font-normal truncate min-w-0 break-words [overflow-wrap:anywhere]">
                             — {activeChar.name}
                           </span>
                         )}
                       </div>
                       {!isEditingThis && (
-                        <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <div className="flex items-center gap-1 shrink-0 ml-auto whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => handleCopyMessageContent(msgKey, msg.content)}
@@ -6363,8 +6366,8 @@ export default function App() {
                           <FormattedRoleplayText text={msg.content} isThought />
                         </div>
                         {msg.model && (
-                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
-                            <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                          <div className="mt-2 pt-1.5 border-t border-dc-gold/20 flex items-center justify-end gap-1.5 min-w-0 max-w-full text-[10px] text-dc-ink/50 font-sans">
+                            <span className="font-mono truncate min-w-0 max-w-[220px]" title={msg.model}>
                               {msg.model}
                             </span>
                             <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
@@ -6382,7 +6385,7 @@ export default function App() {
             return (
               <div
                 key={msg.id ?? msgKey}
-                className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+                className={`flex w-full max-w-full min-w-0 ${isUser ? 'justify-end' : 'justify-start'}`}
               >
                 <div
                   className={`${isUser ? 'dc-bubble-user' : 'dc-bubble-assistant'} ${
@@ -6390,12 +6393,10 @@ export default function App() {
                   } ${isFirstHighlighted ? 'dc-bubble-highlight' : ''}`}
                 >
                   <div
-                    className={`flex items-center justify-between gap-2 mb-1.5 ${
-                      isUser ? 'flex-wrap' : ''
-                    }`}
+                    className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0 mb-1.5`}
                   >
                     <div
-                      className={`text-[10px] font-bold uppercase tracking-widest min-w-0 truncate ${
+                      className={`text-[10px] font-bold uppercase tracking-widest min-w-0 truncate break-words [overflow-wrap:anywhere] ${
                         isUser ? 'text-dc-cream/85' : 'text-dc-gold/85'
                       }`}
                     >
@@ -6403,7 +6404,7 @@ export default function App() {
                     </div>
                     {!isEditingThis &&
                       (isUser ? (
-                        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0 ml-auto">
                           <button
                             type="button"
                             onClick={() => handleCopyMessageContent(msgKey, msg.content)}
@@ -6423,7 +6424,7 @@ export default function App() {
                           </button>
                         </div>
                       ) : (
-                        <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <div className="flex items-center gap-1 shrink-0 ml-auto whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => handleCopyMessageContent(msgKey, msg.content)}
@@ -6535,8 +6536,8 @@ export default function App() {
                         <FormattedRoleplayText text={msg.content} isUser={isUser} />
                       </div>
                       {!isUser && msg.model && (
-                        <div className="mt-2 pt-1.5 border-t border-dc-burgundy/40 flex items-center justify-end gap-1.5 text-[10px] text-dc-ink/50 font-sans">
-                          <span className="font-mono truncate max-w-[220px]" title={msg.model}>
+                        <div className="mt-2 pt-1.5 border-t border-dc-burgundy/40 flex items-center justify-end gap-1.5 min-w-0 max-w-full text-[10px] text-dc-ink/50 font-sans">
+                          <span className="font-mono truncate min-w-0 max-w-[220px]" title={msg.model}>
                             {msg.model}
                           </span>
                           <span className={msgModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
@@ -6568,16 +6569,20 @@ export default function App() {
 
           {/* Immediate Loading / Streaming Response Bubble */}
           {(isLoading || streamingReply) && (
-            <div className={`flex ${streamingType === 'event' ? 'justify-center' : 'justify-start'}`}>
+            <div
+              className={`flex w-full max-w-full min-w-0 ${
+                streamingType === 'event' ? 'justify-center' : 'justify-start'
+              }`}
+            >
               {streamingType === 'event' ? (
                 <div className="dc-bubble-event ring-1 ring-dc-crimson/40">
-                  <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-dc-gold/25">
+                  <div className="flex items-center justify-between gap-2 min-w-0 mb-2 pb-1.5 border-b border-dc-gold/25">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="px-2 py-0.5 rounded-md bg-dc-crimson/80 border border-dc-gold/55 text-[10px] font-bold uppercase tracking-widest text-dc-cream shrink-0">
                         ⚡ EVENT
                       </span>
                       {activeChar && (
-                        <span className="text-[11px] font-medium text-dc-gold/80 truncate">
+                        <span className="text-[11px] font-medium text-dc-gold/80 truncate min-w-0">
                           {activeChar.name}
                         </span>
                       )}
@@ -6603,11 +6608,11 @@ export default function App() {
                 </div>
               ) : streamingType === 'thought' ? (
                 <div className="dc-bubble-thought w-full sm:w-auto">
-                  <div className="flex items-center justify-between gap-2 mb-2">
-                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold">
-                      <span>✦ INNER THOUGHTS</span>
+                  <div className="flex items-center justify-between gap-2 min-w-0 mb-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-dc-gold min-w-0">
+                      <span className="shrink-0 whitespace-nowrap">✦ INNER THOUGHTS</span>
                       {activeChar && (
-                        <span className="text-dc-gold/70 font-normal">
+                        <span className="text-dc-gold/70 font-normal truncate min-w-0">
                           — {activeChar.name}
                         </span>
                       )}
@@ -6627,14 +6632,14 @@ export default function App() {
                         <span className="dc-typing-dot [animation-delay:-0.15s]" />
                         <span className="dc-typing-dot" />
                       </span>
-                      <span>Peeking into {activeChar?.name || 'character'}&apos;s thoughts...</span>
+                      <span className="min-w-0 break-words">Peeking into {activeChar?.name || 'character'}&apos;s thoughts...</span>
                     </div>
                   )}
                 </div>
               ) : (
                 <div className="dc-bubble-assistant">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <div className="text-[10px] font-bold uppercase tracking-widest text-dc-gold/85">
+                  <div className="flex items-center justify-between gap-2 min-w-0 mb-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-dc-gold/85 min-w-0 truncate">
                       {activeChar?.name || 'Character'}
                     </div>
                     <span className={activeHeaderModelIsFree ? 'dc-badge-free' : 'dc-badge-paid'}>
@@ -6699,38 +6704,40 @@ export default function App() {
         !input.trim() &&
         (isGeneratingSuggestions || suggestions.length > 0) &&
         !isLoading && (
-        <div className="px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-burgundy/70 shrink-0">
+        <div className="w-full max-w-full min-w-0 overflow-x-clip px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-burgundy/70 shrink-0">
           {isGeneratingSuggestions ? (
-            <div className="flex items-center gap-2 text-xs text-dc-gold/85 py-1">
-              <span className="inline-block w-2 h-2 rounded-full bg-dc-gold animate-pulse" />
-              <span>Crafting suggested replies for {activeChatPersona.name}...</span>
+            <div className="flex items-center gap-2 min-w-0 text-xs text-dc-gold/85 py-1">
+              <span className="inline-block w-2 h-2 rounded-full bg-dc-gold animate-pulse shrink-0" />
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                Crafting suggested replies for {activeChatPersona.name}...
+              </span>
             </div>
           ) : (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-dc-gold/85">
+            <div className="space-y-2 min-w-0 max-w-full">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-dc-gold/85 truncate min-w-0">
                   Suggested Replies ({suggestions.length})
                 </span>
                 <button
                   type="button"
                   onClick={() => setAreSuggestionsCollapsed((prev) => !prev)}
                   aria-expanded={!areSuggestionsCollapsed}
-                  className="px-2.5 py-0.5 rounded-full bg-dc-bg hover:bg-dc-burgundy/45 border border-dc-gold/40 hover:border-dc-gold text-[11px] font-medium text-dc-gold transition-colors"
+                  className="px-2.5 py-0.5 rounded-full bg-dc-bg hover:bg-dc-burgundy/45 border border-dc-gold/40 hover:border-dc-gold text-[11px] font-medium text-dc-gold shrink-0 transition-colors"
                 >
                   {areSuggestionsCollapsed ? 'Show' : 'Hide'}
                 </button>
               </div>
               {!areSuggestionsCollapsed && (
-                <div className="flex flex-col md:flex-row md:items-stretch gap-2">
+                <div className="flex flex-col md:flex-row md:items-stretch gap-2 min-w-0 max-w-full">
                   {suggestions.map((suggestion, idx) => (
                     <div
                       key={idx}
-                      className="w-full md:w-auto md:flex-1 min-w-0 flex items-stretch rounded-xl bg-dc-bg border border-dc-gold/30 hover:border-dc-gold transition-colors overflow-hidden"
+                      className="w-full max-w-full md:w-auto md:flex-1 min-w-0 flex items-stretch rounded-xl bg-dc-bg border border-dc-gold/30 hover:border-dc-gold transition-colors overflow-hidden"
                     >
                       <button
                         type="button"
                         onClick={() => sendMessage(suggestion)}
-                        className="flex-1 min-w-0 text-left px-3.5 py-2.5 hover:bg-dc-burgundy/35 font-serif text-[15px] sm:text-[14.5px] text-dc-ink leading-[1.62] break-words transition-colors"
+                        className="flex-1 min-w-0 text-left px-3.5 py-2.5 hover:bg-dc-burgundy/35 font-serif text-[15px] sm:text-[14.5px] text-dc-ink leading-[1.62] break-words [overflow-wrap:anywhere] transition-colors"
                       >
                         <FormattedRoleplayText text={suggestion} isUser />
                       </button>
@@ -6761,10 +6768,10 @@ export default function App() {
       {!apiKey.trim() &&
         !(isPersonaModalOpen && isPersonaOnboardingRequired) &&
         !isApiOnboardingOpen && (
-          <div className="px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-gold/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="w-full max-w-full min-w-0 px-3 sm:px-4 py-2 bg-dc-surface border-t border-dc-gold/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 text-xs text-dc-cream/90 min-w-0">
               <span className="w-2 h-2 rounded-full bg-dc-crimson ring-1 ring-dc-gold shrink-0" />
-              <span>OpenRouter API key needed to send messages</span>
+              <span className="min-w-0 break-words">OpenRouter API key needed to send messages</span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -6798,9 +6805,9 @@ export default function App() {
           e.preventDefault();
           sendMessage();
         }}
-        className="bg-dc-surface border-t border-dc-burgundy/80 shrink-0 pb-[env(safe-area-inset-bottom)]"
+        className="w-full max-w-full min-w-0 overflow-x-clip bg-dc-surface border-t border-dc-burgundy/80 shrink-0 pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="p-2.5 sm:p-3">
+        <div className="w-full max-w-full min-w-0 p-2.5 sm:p-3">
           {!isLoading &&
             failedTurn?.kind === 'thought' &&
             failedTurn.characterId === activeCharId && (
@@ -6926,7 +6933,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex items-end gap-1.5">
+          <div className="flex items-end gap-1.5 w-full max-w-full min-w-0">
             {isDictationSupported && (
               <button
                 type="button"
