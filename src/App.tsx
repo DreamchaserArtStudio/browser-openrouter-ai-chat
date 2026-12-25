@@ -3729,7 +3729,28 @@ export default function App() {
       const allMsgs = await db.messages.toArray();
       const allCustomModels = await db.customModels.orderBy('createdAt').toArray();
       const allPersonas = await db.personas.orderBy('createdAt').toArray();
-      const allStories = await db.stories.orderBy('updatedAt').reverse().toArray();
+      const allStoriesRaw = await db.stories.orderBy('updatedAt').reverse().toArray();
+      const allStories: SavedStory[] = allStoriesRaw.map((story) => {
+        const sanitized = sanitizeStoredStoryFields(story.storyText, story.summary);
+        return {
+          ...(story.id !== undefined ? { id: story.id } : {}),
+          chatId: story.chatId,
+          characterSlug: story.characterSlug,
+          characterName: story.characterName,
+          title: story.title,
+          storyText: sanitized.storyText,
+          summary: sanitized.summary,
+          lastMessageCount:
+            typeof story.lastMessageCount === 'number' && Number.isFinite(story.lastMessageCount)
+              ? Math.max(0, Math.floor(story.lastMessageCount))
+              : 0,
+          isEdited: story.isEdited === true,
+          updatedAt:
+            typeof story.updatedAt === 'number' && Number.isFinite(story.updatedAt)
+              ? story.updatedAt
+              : Date.now(),
+        };
+      });
 
       const perCharacterSessionIds: Record<
         number,
@@ -3782,7 +3803,7 @@ export default function App() {
       );
       setExportImportFeedback({
         kind: 'success',
-        message: `Exported full backup (${allChars.length} character${allChars.length === 1 ? '' : 's'}, ${allMsgs.length} message${allMsgs.length === 1 ? '' : 's'}).`,
+        message: `Exported full backup (${allChars.length} character${allChars.length === 1 ? '' : 's'}, ${allMsgs.length} message${allMsgs.length === 1 ? '' : 's'}, ${allStories.length} stor${allStories.length === 1 ? 'y' : 'ies'}).`,
       });
     } catch (err: any) {
       setExportImportFeedback({
@@ -3838,6 +3859,9 @@ export default function App() {
       const exportedMessages = includeChats
         ? (await db.messages.toArray()).filter((m) => selectedSet.has(m.characterId))
         : [];
+      const exportedStories: SavedStory[] = includeChats
+        ? await getStoriesForExportedCharacters(chosenChars, allChars)
+        : [];
 
       const exportedCharacters = chosenChars.map((c) => {
         const cleanMemories = normalizeMemories(c.memories);
@@ -3865,6 +3889,7 @@ export default function App() {
         customSettingPresets: linkedCustomPresets,
         characters: exportedCharacters,
         messages: exportedMessages,
+        ...(includeChats ? { stories: exportedStories } : {}),
       };
 
       const dateStamp = new Date().toISOString().slice(0, 10);
@@ -3876,7 +3901,7 @@ export default function App() {
       setExportImportFeedback({
         kind: 'success',
         message: includeChats
-          ? `Exported ${exportedCharacters.length} character${exportedCharacters.length === 1 ? '' : 's'} with ${exportedMessages.length} message${exportedMessages.length === 1 ? '' : 's'}.`
+          ? `Exported ${exportedCharacters.length} character${exportedCharacters.length === 1 ? '' : 's'} with ${exportedMessages.length} message${exportedMessages.length === 1 ? '' : 's'}${exportedStories.length > 0 ? ` and ${exportedStories.length} stor${exportedStories.length === 1 ? 'y' : 'ies'}` : ''}.`
           : `Exported ${exportedCharacters.length} character setup${exportedCharacters.length === 1 ? '' : 's'} (no chat history).`,
       });
     } catch (err: any) {
@@ -3978,6 +4003,71 @@ export default function App() {
           : story;
       })
     );
+  };
+
+  const getStoriesForExportedCharacters = async (
+    chosenChars: CharacterProfile[],
+    allChars: CharacterProfile[]
+  ): Promise<SavedStory[]> => {
+    const selectedIdSet = new Set(
+      chosenChars.map((c) => c.id).filter((id): id is number => typeof id === 'number')
+    );
+    const existingCharIdSet = new Set(
+      allChars.map((c) => c.id).filter((id): id is number => typeof id === 'number')
+    );
+    const selectedSlugSet = new Set(
+      chosenChars.map((c) => sanitizeExportFilename(c.name)).filter(Boolean)
+    );
+    const allStories = await db.stories.orderBy('updatedAt').reverse().toArray();
+    return allStories
+      .filter((story) => {
+        if (typeof story.chatId === 'number' && Number.isFinite(story.chatId)) {
+          if (selectedIdSet.has(story.chatId)) return true;
+          if (existingCharIdSet.has(story.chatId)) return false;
+        }
+        const storySlug = sanitizeExportFilename(
+          story.characterSlug || story.characterName || ''
+        );
+        return Boolean(storySlug) && selectedSlugSet.has(storySlug);
+      })
+      .map((story) => {
+        const sanitized = sanitizeStoredStoryFields(story.storyText, story.summary);
+        return {
+          ...(story.id !== undefined ? { id: story.id } : {}),
+          chatId: story.chatId,
+          characterSlug: story.characterSlug,
+          characterName: story.characterName,
+          title: story.title,
+          storyText: sanitized.storyText,
+          summary: sanitized.summary,
+          lastMessageCount:
+            typeof story.lastMessageCount === 'number' && Number.isFinite(story.lastMessageCount)
+              ? Math.max(0, Math.floor(story.lastMessageCount))
+              : 0,
+          isEdited: story.isEdited === true,
+          updatedAt:
+            typeof story.updatedAt === 'number' && Number.isFinite(story.updatedAt)
+              ? story.updatedAt
+              : Date.now(),
+        };
+      })
+      .filter((story) => Boolean(story.storyText));
+  };
+
+  const upsertStoryForChat = async (storyRecord: SavedStory): Promise<void> => {
+    const existingMatches = await db.stories
+      .where('chatId')
+      .equals(storyRecord.chatId)
+      .toArray();
+    if (existingMatches.length > 0) {
+      existingMatches.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const existingId = existingMatches[0].id;
+      if (existingId !== undefined) {
+        await db.stories.update(existingId, storyRecord);
+        return;
+      }
+    }
+    await db.stories.add(storyRecord);
   };
 
   const refreshStoriesState = async () => {
@@ -4588,6 +4678,9 @@ export default function App() {
           : [];
       const presetsList = normalizeCustomSettingPresets(data.customSettingPresets);
       const customModelsCount = Array.isArray(data.customModels) ? data.customModels.length : 0;
+      const storiesCount = Array.isArray(data.stories)
+        ? data.stories.filter((s: unknown) => Boolean(s) && typeof s === 'object').length
+        : 0;
 
       const messageCountsByCharIndex = chars.map((rawChar) => {
         if (resolvedExportType === 'characters-setup-only') return 0;
@@ -4608,6 +4701,7 @@ export default function App() {
         personas: personasList,
         customSettingPresets: presetsList,
         customModelsCount,
+        storiesCount,
         messageCountsByCharIndex,
       };
 
@@ -4652,11 +4746,15 @@ export default function App() {
       const importedPresets = preview.customSettingPresets;
       setCustomSettingPresets(importedPresets);
 
+      const hasStoriesArray = Array.isArray(data.stories);
+
       await db.messages.clear();
       await db.characters.clear();
       await db.customModels.clear();
       await db.personas.clear();
-      await db.stories.clear();
+      if (hasStoriesArray) {
+        await db.stories.clear();
+      }
 
       for (const key of Object.keys(localStorage)) {
         if (
@@ -4978,7 +5076,9 @@ export default function App() {
         }
       }
 
-      if (Array.isArray(data.stories)) {
+      let restoredStoriesCount = 0;
+      if (hasStoriesArray) {
+        const storiesToRestore: SavedStory[] = [];
         for (const rawStory of data.stories) {
           if (!rawStory || typeof rawStory !== 'object') continue;
           const mappedChatId =
@@ -4998,7 +5098,7 @@ export default function App() {
             typeof rawStory.characterName === 'string' && rawStory.characterName.trim()
               ? rawStory.characterName.trim()
               : 'Character';
-          await db.stories.add({
+          storiesToRestore.push({
             chatId: mappedChatId,
             characterSlug:
               typeof rawStory.characterSlug === 'string' && rawStory.characterSlug.trim()
@@ -5014,14 +5114,18 @@ export default function App() {
             lastMessageCount:
               typeof rawStory.lastMessageCount === 'number' &&
               Number.isFinite(rawStory.lastMessageCount)
-                ? rawStory.lastMessageCount
+                ? Math.max(0, Math.floor(rawStory.lastMessageCount))
                 : 0,
-            isEdited: Boolean(rawStory.isEdited),
+            isEdited: rawStory.isEdited === true,
             updatedAt:
               typeof rawStory.updatedAt === 'number' && Number.isFinite(rawStory.updatedAt)
                 ? rawStory.updatedAt
                 : Date.now(),
           });
+        }
+        if (storiesToRestore.length > 0) {
+          await db.stories.bulkAdd(storiesToRestore);
+          restoredStoriesCount = storiesToRestore.length;
         }
       }
       await refreshStoriesState().catch(() => {});
@@ -5051,7 +5155,7 @@ export default function App() {
       setExportImportFeedback(null);
       setIsExportImportModalOpen(false);
       showToast(
-        `Backup restored (${refreshedChars.length} character${refreshedChars.length === 1 ? '' : 's'}, ${preview.messages.length} message${preview.messages.length === 1 ? '' : 's'}).`
+        `Backup restored (${refreshedChars.length} character${refreshedChars.length === 1 ? '' : 's'}, ${preview.messages.length} message${preview.messages.length === 1 ? '' : 's'}${hasStoriesArray ? `, ${restoredStoriesCount} stor${restoredStoriesCount === 1 ? 'y' : 'ies'}` : ''}).`
       );
     } catch (err: any) {
       setExportImportFeedback({
@@ -5193,6 +5297,14 @@ export default function App() {
         (refreshedPersonas.find((p) => p.isDefault) || refreshedPersonas[0])?.id;
 
       const msgIdMap = new Map<number, number>();
+      const allPreviewCharIds = new Set(
+        preview.characters
+          .map((c) => c?.id)
+          .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+      );
+      const importedCharIdMap = new Map<number, number>();
+      const importedCharMetaByNewId = new Map<number, { newId: number; name: string }>();
+      const importedCharBySlug = new Map<string, Array<{ newId: number; name: string }>>();
       let firstNewCharId: number | null = null;
       let totalImportedMessages = 0;
 
@@ -5254,6 +5366,21 @@ export default function App() {
         if (firstNewCharId === null) {
           firstNewCharId = newCharId;
         }
+        const importedCharName =
+          typeof charWithoutId.name === 'string' && charWithoutId.name.trim()
+            ? charWithoutId.name.trim()
+            : 'Character';
+        const importedCharMeta = { newId: newCharId, name: importedCharName };
+        importedCharMetaByNewId.set(newCharId, importedCharMeta);
+        if (typeof oldCharId === 'number' && Number.isFinite(oldCharId)) {
+          importedCharIdMap.set(oldCharId, newCharId);
+        }
+        const importedCharSlug = sanitizeExportFilename(importedCharName);
+        if (importedCharSlug) {
+          const slugGroup = importedCharBySlug.get(importedCharSlug) ?? [];
+          slugGroup.push(importedCharMeta);
+          importedCharBySlug.set(importedCharSlug, slugGroup);
+        }
 
         if (includeChats) {
           const charMsgs =
@@ -5312,6 +5439,92 @@ export default function App() {
         }
       }
 
+      let restoredStoriesCount = 0;
+      if (includeChats && Array.isArray(preview.rawData.stories)) {
+        const bestStoryByChatId = new Map<number, SavedStory>();
+        for (const rawStory of preview.rawData.stories) {
+          if (!rawStory || typeof rawStory !== 'object') continue;
+          const hasValidChatId =
+            typeof rawStory.chatId === 'number' && Number.isFinite(rawStory.chatId);
+          const rawStorySlug = sanitizeExportFilename(
+            typeof rawStory.characterSlug === 'string' && rawStory.characterSlug.trim()
+              ? rawStory.characterSlug
+              : typeof rawStory.characterName === 'string'
+                ? rawStory.characterName
+                : ''
+          );
+
+          let targetChar: { newId: number; name: string } | undefined;
+          if (hasValidChatId && importedCharIdMap.has(rawStory.chatId)) {
+            targetChar = importedCharMetaByNewId.get(importedCharIdMap.get(rawStory.chatId)!);
+          } else if (!hasValidChatId || !allPreviewCharIds.has(rawStory.chatId)) {
+            const slugMatches = rawStorySlug ? importedCharBySlug.get(rawStorySlug) : undefined;
+            if (slugMatches && slugMatches.length === 1) {
+              targetChar = slugMatches[0];
+            } else if (
+              !hasValidChatId &&
+              !rawStorySlug &&
+              preview.characters.length === 1 &&
+              selectedChars.length === 1 &&
+              firstNewCharId !== null
+            ) {
+              targetChar = importedCharMetaByNewId.get(firstNewCharId);
+            }
+          }
+          if (!targetChar) continue;
+
+          const sanitizedImported = sanitizeStoredStoryFields(
+            typeof rawStory.storyText === 'string' ? rawStory.storyText : '',
+            typeof rawStory.summary === 'string' ? rawStory.summary : ''
+          );
+          if (!sanitizedImported.storyText) continue;
+
+          const characterName =
+            typeof rawStory.characterName === 'string' && rawStory.characterName.trim()
+              ? rawStory.characterName.trim()
+              : targetChar.name;
+          const updatedAt =
+            typeof rawStory.updatedAt === 'number' && Number.isFinite(rawStory.updatedAt)
+              ? rawStory.updatedAt
+              : Date.now();
+          const existingCandidate = bestStoryByChatId.get(targetChar.newId);
+          if (existingCandidate && existingCandidate.updatedAt > updatedAt) {
+            continue;
+          }
+
+          bestStoryByChatId.set(targetChar.newId, {
+            chatId: targetChar.newId,
+            characterSlug:
+              typeof rawStory.characterSlug === 'string' && rawStory.characterSlug.trim()
+                ? sanitizeExportFilename(rawStory.characterSlug)
+                : sanitizeExportFilename(characterName),
+            title:
+              typeof rawStory.title === 'string' && rawStory.title.trim()
+                ? rawStory.title.trim()
+                : `${characterName} — Story`,
+            characterName,
+            storyText: sanitizedImported.storyText,
+            summary: sanitizedImported.summary,
+            lastMessageCount:
+              typeof rawStory.lastMessageCount === 'number' &&
+              Number.isFinite(rawStory.lastMessageCount)
+                ? Math.max(0, Math.floor(rawStory.lastMessageCount))
+                : 0,
+            isEdited: rawStory.isEdited === true,
+            updatedAt,
+          });
+        }
+
+        for (const storyRecord of bestStoryByChatId.values()) {
+          await upsertStoryForChat(storyRecord);
+          restoredStoriesCount += 1;
+        }
+        if (restoredStoriesCount > 0) {
+          await refreshStoriesState().catch(() => {});
+          await refreshLibraryChatStats().catch(() => {});
+        }
+      }
+
       setEditingMessageId(null);
       setEditingMessageDraft('');
       setFailedTurn(null);
@@ -5334,13 +5547,17 @@ export default function App() {
         selectedChars.length === 1 && typeof selectedChars[0]?.name === 'string'
           ? selectedChars[0].name.trim()
           : '';
+      const storiesSuffix =
+        includeChats && restoredStoriesCount > 0
+          ? `, ${restoredStoriesCount} stor${restoredStoriesCount === 1 ? 'y' : 'ies'}`
+          : '';
       const importSuccessMessage =
         selectedChars.length === 1
           ? singleCharName
-            ? `Imported "${singleCharName}" (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}` : 'ready for a fresh chat'}).`
-            : `Character imported (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}` : 'ready for a fresh chat'}).`
+            ? `Imported "${singleCharName}" (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}${storiesSuffix}` : 'ready for a fresh chat'}).`
+            : `Character imported (${includeChats ? `${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}${storiesSuffix}` : 'ready for a fresh chat'}).`
           : includeChats
-            ? `Imported ${selectedChars.length} characters with ${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}.`
+            ? `Imported ${selectedChars.length} characters with ${totalImportedMessages} message${totalImportedMessages === 1 ? '' : 's'}${storiesSuffix}.`
             : `Imported ${selectedChars.length} characters ready for fresh chats.`;
 
       setParsedImport(null);
@@ -8394,8 +8611,9 @@ export default function App() {
                       <p className="text-xs text-dc-ink/70 mt-1 leading-relaxed">
                         Exports everything needed to resume on another machine: all{' '}
                         {characters.length} character{characters.length === 1 ? '' : 's'}, chat
-                        histories, journals, personas, custom world presets, custom models,
-                        prompt caching &amp; style settings.
+                        histories, journals, {savedStories.length} saved{' '}
+                        {savedStories.length === 1 ? 'story' : 'stories'}, personas, custom world
+                        presets, custom models, prompt caching &amp; style settings.
                       </p>
                     </div>
                   </div>
@@ -8436,7 +8654,7 @@ export default function App() {
                         Characters + Chats &amp; Journal
                       </div>
                       <div className="text-[11px] text-dc-ink/65 mt-0.5">
-                        Includes messages, Journal, linked personas &amp; custom presets
+                        Includes messages, Journal, saved stories, linked personas &amp; custom presets
                       </div>
                     </button>
 
@@ -8672,12 +8890,23 @@ export default function App() {
                         </div>
                       </div>
 
-                      {parsedImport.exportedAt && (
+                      {(parsedImport.exportedAt ||
+                        parsedImport.customModelsCount > 0 ||
+                        parsedImport.storiesCount > 0) && (
                         <p className="text-[11px] text-dc-ink/55">
-                          Exported: {new Date(parsedImport.exportedAt).toLocaleString()}
-                          {parsedImport.customModelsCount > 0
-                            ? ` • Custom Models: ${parsedImport.customModelsCount}`
-                            : ''}
+                          {[
+                            parsedImport.exportedAt
+                              ? `Exported: ${new Date(parsedImport.exportedAt).toLocaleString()}`
+                              : null,
+                            parsedImport.storiesCount > 0
+                              ? `Stories: ${parsedImport.storiesCount}`
+                              : null,
+                            parsedImport.customModelsCount > 0
+                              ? `Custom Models: ${parsedImport.customModelsCount}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' • ')}
                         </p>
                       )}
                     </section>
@@ -8720,8 +8949,8 @@ export default function App() {
                               Import Chosen Characters with Chats
                             </div>
                             <div className="text-[11px] text-dc-ink/65 mt-0.5">
-                              Adds selected characters, their messages, and journals to your
-                              existing library without deleting current characters.
+                              Adds selected characters, their messages, journals, and saved stories
+                              to your existing library without deleting current characters.
                             </div>
                           </button>
                         )}
@@ -8740,7 +8969,7 @@ export default function App() {
                           </div>
                           <div className="text-[11px] text-dc-ink/65 mt-0.5">
                             Imports character sheets, memories, initial history, and opening
-                            greeting only — ignoring saved chat history.
+                            greeting only — ignoring saved chat history and stories.
                           </div>
                         </button>
                       </div>

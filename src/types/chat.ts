@@ -152,6 +152,7 @@ export interface ParsedImportPreview {
   personas: any[];
   customSettingPresets: SettingPreset[];
   customModelsCount: number;
+  storiesCount: number;
   messageCountsByCharIndex: number[];
 }
 
