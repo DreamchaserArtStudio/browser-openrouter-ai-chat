@@ -5997,7 +5997,7 @@ export default function App() {
                   <div className="my-1 border-t border-dc-burgundy/70" />
 
                   <a
-                    href="https://github.com/MariannaJan/browser-openrouter-ai-chat"
+                    href="https://github.com/DreamchaserArtStudio/browser-openrouter-ai-chat"
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setIsMenuOpen(false)}
