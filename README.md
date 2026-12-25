@@ -70,7 +70,42 @@ If you want to modify the code, customize the theme, or build the bundle yoursel
    npm run build
    ```
    *(If hosting on a custom subpath, check `base` in `vite.config.ts`—e.g. `base: '/dark-chat/'`—before running `npm run build`.)*
-5. **Connect OpenRouter:** Open the app, complete persona setup, and add your OpenRouter API key (`sk-or-v1-...`) in **Models** (stored locally in your browser).
+5. **Run tests (optional):** Run `npm test` for the offline Vitest suite (see [Testing](#testing) below).
+6. **Connect OpenRouter:** Open the app, complete persona setup, and add your OpenRouter API key (`sk-or-v1-...`) in **Models** (stored locally in your browser).
+
+---
+
+## Testing
+
+All tests run completely offline—OpenRouter requests are mocked or aborted, and Dexie runs against `fake-indexeddb` in unit/integration tests.
+
+### Running Tests
+
+* **Unit, integration & interaction tests (Vitest):**
+  ```bash
+  npm test
+  ```
+  For watch mode while editing:
+  ```bash
+  npm run test:watch
+  ```
+* **Mobile E2E smoke test (Playwright):**
+  ```bash
+  npm run build
+  npm run test:e2e
+  ```
+  If Chromium is not yet installed on your machine or Codespace, install it first with:
+  ```bash
+  npx playwright install chromium
+  ```
+  In CI/Codespaces or containers with a preinstalled Chromium binary, set `PLAYWRIGHT_EXECUTABLE_PATH` to point Playwright at that executable.
+
+### What the Test Suite Covers
+
+* **Unit & parser tests (`src/test/unit.test.ts`):** `FIELD_LIMITS` (History: `1200`, Story Journal: `2000`), story delimiter stripping (`<<<SUMMARY>>>` / `<<<END_STORY>>>` / typoed tags) and summary capping, `/i` and `/e` command parsing, dictation spacing and error mapping, prompt block ordering, `session_id` sticky routing, and `cache_control` breakpoints.
+* **Dexie & backup/import integration tests (`src/test/dexie-backup.test.tsx`):** Full JSON backup round-trips (defaulting `isEdited: false`), backward compatibility for legacy backups without `stories`, character-with-chats export/import with slug-only fallback remapping, and setup-only exports/imports leaving `stories` untouched.
+* **Component interaction tests (`src/test/interactions.test.tsx`):** Icon-only accessible **Copy**/**Fork** buttons alongside prominent **Regenerate**/**Edit** labels, suggested reply **Edit** (focuses composer without sending) vs. direct card click send, and Web Speech API hidden-when-unsupported behavior plus `abort()` cleanup on chat switch and unmount.
+* **Mobile E2E smoke test (`e2e/mobile-smoke.spec.ts`):** Serves the built `dist/` bundle under `/dark-chat/` at `390x844` (via `e2e/serve-dist.mjs`), seeds a long character name and unbroken message token in IndexedDB, aborts live OpenRouter calls, and asserts zero horizontal overflow (`document.documentElement.scrollWidth <= document.documentElement.clientWidth`).
 
 ---
 
