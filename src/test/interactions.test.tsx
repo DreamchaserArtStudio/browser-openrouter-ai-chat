@@ -237,4 +237,155 @@ describe('UI component interactions', () => {
     unmount();
     expect(rec2.abort).toHaveBeenCalledTimes(1);
   });
+
+  it('renders failed journal badge and retry indicator, retries via Update from New Events, and exposes Rebuild Full Journal', async () => {
+    localStorage.setItem('dc_defaults_seeded', 'true');
+    localStorage.setItem('dc_api_key', 'sk-test-local-only');
+    localStorage.setItem('dc_context_window_size', '0');
+
+    const { charId } = await withTestDb(async (db) => {
+      const personaId = (await db.personas.add({
+        name: 'Clara',
+        gender: 'Female',
+        personality: 'Bold',
+        appearance: 'Coat',
+        isDefault: true,
+        createdAt: 1000,
+      })) as number;
+
+      const charId = (await db.characters.add({
+        name: 'Vesper',
+        gender: 'Male',
+        personality: 'Brooding',
+        appearance: 'Tall',
+        setting: 'Harbor',
+        greeting: 'Welcome back.',
+        journal: 'Prior canon summary.',
+        journalLastMessageId: 1,
+        journalUpdatedAt: 1000,
+        journalStatus: 'failed',
+        lastJournalError: 'Rate limited by provider (HTTP 429).',
+        chatStyle: 'dark',
+        personaId,
+        createdAt: 1000,
+      })) as number;
+
+      await db.messages.add({
+        id: 1,
+        characterId: charId,
+        role: 'assistant',
+        type: 'normal',
+        content: 'Welcome back.',
+        timestamp: 1100,
+      });
+      await db.messages.add({
+        id: 2,
+        characterId: charId,
+        role: 'user',
+        type: 'normal',
+        content: 'I brought the ledger.',
+        timestamp: 1200,
+      });
+
+      return { charId };
+    });
+
+    const journalRequests: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+          journalRequests.push(JSON.parse(String(init?.body || '{}')));
+          return createJsonResponse({
+            choices: [
+              {
+                message: { content: 'Clara delivered the ledger to Vesper at the harbor.' },
+                finish_reason: 'stop',
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected live network call blocked in tests: ${url}`);
+      })
+    );
+
+    render(<App />);
+    await screen.findByText('Welcome back.');
+
+    // Header shows compact failed indicator and Retry button
+    const failedBadge = screen.getByRole('button', { name: 'Journal update failed — open Journal' });
+    const headerRetryBtn = screen.getByRole('button', { name: 'Retry journal update' });
+    expect(failedBadge).toBeInTheDocument();
+    expect(headerRetryBtn).toBeInTheDocument();
+
+    // Open Journal modal -> shows Failed pill, sanitized error alert, Retry Update, Update from New Events, and Rebuild Full Journal
+    fireEvent.click(failedBadge);
+    expect(await screen.findByLabelText('Journal status: failed')).toHaveTextContent(/Failed/i);
+    expect(screen.getByText(/Rate limited by provider \(HTTP 429\)\./i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Update from New Events' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rebuild Full Journal' })).toBeInTheDocument();
+
+    // Trigger retry from the Journal modal alert
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Update' }));
+
+    await waitFor(async () => {
+      const char = await withTestDb((db) => db.characters.get(charId));
+      expect(char?.journalStatus).toBe('ok');
+      expect(char?.lastJournalError).toBe('');
+      expect(char?.journalLastMessageId).toBe(2);
+      expect(char?.journal).toBe('Clara delivered the ledger to Vesper at the harbor.');
+    });
+
+    expect(journalRequests).toHaveLength(1);
+    expect(screen.getByLabelText('Journal status: ok')).toHaveTextContent(/Synced/i);
+    expect(
+      screen.queryByRole('button', { name: 'Retry journal update' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('moves total character count into Characters modal and shows active message count next to style pill', async () => {
+    await seedTwoChats();
+    render(<App />);
+    await screen.findByText('Welcome back.');
+
+    const charsBtn = screen.getByRole('button', { name: 'Characters' });
+    expect(charsBtn.textContent?.trim()).toBe('Characters');
+    expect(screen.getByLabelText('1 message')).toHaveTextContent('1');
+
+    fireEvent.click(charsBtn);
+    const dialog = await screen.findByRole('dialog', { name: 'Characters' });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByLabelText('2 characters')).toHaveTextContent('2');
+  });
+
+  it('auto-scrolls the active character card into center view when Characters modal opens without focusing search or re-scrolling on typing', async () => {
+    await seedTwoChats();
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+
+    try {
+      render(<App />);
+      await screen.findByText('Welcome back.');
+      scrollSpy.mockClear();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Characters' }));
+      await screen.findByRole('dialog', { name: 'Characters' });
+
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
+      const scrolledEl = scrollSpy.mock.instances[0] as HTMLElement;
+      expect(scrolledEl.textContent).toContain('Vesper');
+
+      const searchInput = screen.getByLabelText('Search characters');
+      expect(document.activeElement).not.toBe(searchInput);
+
+      fireEvent.change(searchInput, { target: { value: 'Ves' } });
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
 });

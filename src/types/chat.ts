@@ -56,6 +56,8 @@ export interface OpenRouterChatCompletionResponse {
   error?: OpenRouterErrorPayload;
 }
 
+export type JournalSyncStatus = 'ok' | 'pending' | 'failed' | 'stale';
+
 export interface CharacterProfile {
   id?: number;
   name: string;
@@ -72,6 +74,8 @@ export interface CharacterProfile {
   journal?: string;
   journalLastMessageId?: number;
   journalUpdatedAt?: number;
+  journalStatus?: JournalSyncStatus;
+  lastJournalError?: string;
   createdAt: number;
 }
 

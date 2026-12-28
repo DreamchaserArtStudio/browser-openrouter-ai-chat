@@ -10,6 +10,7 @@ import {
   type ChatMessage,
   type ChatStyleId,
   type CustomModel,
+  type JournalSyncStatus,
   type OpenRouterChatCompletionResponse,
   type SettingPreset,
   type StyleConfigs,
@@ -459,6 +460,97 @@ export interface JournalOpenRouterRequestConfig {
   init: RequestInit;
 }
 
+export const OPENROUTER_DISABLE_REASONING = { enabled: false } as const;
+
+export function isReasoningUnsupportedError(status: number, errorPayloadOrText: unknown): boolean {
+  if (status !== 400 && status !== 422) return false;
+  if (errorPayloadOrText === null || errorPayloadOrText === undefined) return false;
+
+  let text = '';
+  if (typeof errorPayloadOrText === 'string') {
+    text = errorPayloadOrText;
+    try {
+      const parsed = JSON.parse(errorPayloadOrText) as Record<string, any>;
+      const nested = [
+        parsed?.error?.message,
+        parsed?.error?.code,
+        parsed?.error?.metadata?.raw,
+        parsed?.message,
+        parsed?.detail,
+      ]
+        .filter((v) => v !== undefined && v !== null)
+        .map((v) => (typeof v === 'string' ? v : JSON.stringify(v)));
+      if (nested.length > 0) {
+        text = `${nested.join(' ')} ${errorPayloadOrText}`;
+      }
+    } catch {
+      // Plain text error body is fine
+    }
+  } else if (typeof errorPayloadOrText === 'object') {
+    const obj = errorPayloadOrText as Record<string, any>;
+    text = [
+      obj?.error?.message,
+      obj?.error?.code,
+      obj?.error?.metadata?.raw,
+      obj?.message,
+      obj?.detail,
+    ]
+      .filter((v) => v !== undefined && v !== null)
+      .map((v) => (typeof v === 'string' ? v : JSON.stringify(v)))
+      .join(' ');
+  }
+
+  return /\breasoning\b/i.test(text);
+}
+
+export function stripReasoningFromRequestInit(init: RequestInit): RequestInit | null {
+  if (typeof init.body !== 'string') return null;
+  try {
+    const parsed = JSON.parse(init.body) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'reasoning')) return null;
+    delete parsed.reasoning;
+    return {
+      ...init,
+      body: JSON.stringify(parsed),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface OpenRouterFetchWithReasoningFallbackResult {
+  response: Response;
+  retriedWithoutReasoning: boolean;
+}
+
+export async function fetchOpenRouterWithReasoningFallback(
+  url: string,
+  init: RequestInit,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<OpenRouterFetchWithReasoningFallbackResult> {
+  const response = await fetchFn(url, init);
+  if (response.status !== 400 && response.status !== 422) {
+    return { response, retriedWithoutReasoning: false };
+  }
+
+  const errorText = await response
+    .clone()
+    .text()
+    .catch(() => '');
+  if (!isReasoningUnsupportedError(response.status, errorText)) {
+    return { response, retriedWithoutReasoning: false };
+  }
+
+  const retryInit = stripReasoningFromRequestInit(init);
+  if (!retryInit) {
+    return { response, retriedWithoutReasoning: false };
+  }
+
+  const retryResponse = await fetchFn(url, retryInit);
+  return { response: retryResponse, retriedWithoutReasoning: true };
+}
+
 export function buildJournalOpenRouterRequestConfig(params: {
   apiKey: string;
   model: string;
@@ -509,6 +601,7 @@ export function buildJournalOpenRouterRequestConfig(params: {
         stream: false,
         temperature,
         max_tokens: maxTokens,
+        reasoning: OPENROUTER_DISABLE_REASONING,
         messages: [
           { role: 'system', content: systemContent },
           { role: 'user', content: userPrompt },
@@ -760,7 +853,10 @@ export async function finalizeJournalText(
         signal: controller.signal,
       });
 
-      const response = await fetch(requestConfig.url, requestConfig.init);
+      const { response } = await fetchOpenRouterWithReasoningFallback(
+        requestConfig.url,
+        requestConfig.init
+      );
       if (response.ok) {
         const data = (await response.json()) as OpenRouterChatCompletionResponse;
         const choice = data.choices?.[0];
@@ -787,6 +883,445 @@ export async function finalizeJournalText(
 
   // Mathematical hard-ceiling invariant: never return > FIELD_LIMITS.storyJournal (2000)
   return finalized.length <= maxChars ? finalized : finalized.slice(0, maxChars).trimEnd();
+}
+
+// --- Journal Resilience: Validation, Sanitization, Retry/Fallback & Sync Status ---
+
+export const JOURNAL_DEFAULT_RETRY_DELAYS_MS = [350, 800] as const;
+export const JOURNAL_DEFAULT_TIMEOUT_MS = 20000;
+
+export function normalizeJournalStatus(
+  raw: unknown,
+  options: { coercePendingToOk?: boolean } = {}
+): JournalSyncStatus {
+  if (raw === 'failed' || raw === 'stale' || raw === 'ok') return raw;
+  if (raw === 'pending') return options.coercePendingToOk ? 'ok' : 'pending';
+  return 'ok';
+}
+
+export function sanitizeJournalErrorReason(raw: unknown, maxLen: number = 160): string {
+  const fallback = 'Journal update failed.';
+  if (raw === null || raw === undefined) return fallback;
+
+  let text =
+    typeof raw === 'string'
+      ? raw
+      : raw instanceof Error
+        ? raw.message
+        : typeof (raw as { message?: unknown }).message === 'string'
+          ? String((raw as { message?: unknown }).message)
+          : '';
+
+  // Strip stack traces, newlines, control chars, and potential API keys / bearer tokens
+  text = Array.from(text.split(/\r?\n/)[0])
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f ? ' ' : ch;
+    })
+    .join('')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return fallback;
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function isStoryEnvelopeLeakInJournal(text: string): boolean {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  return /<{2,3}\s*(?:END_)?(?:STORY|SUMMARY)\s*>{2,3}|<<<\s*(?:END_)?(?:STORY|SUMMARY)\b/i.test(text);
+}
+
+export function validateJournalResponseText(
+  rawText: unknown
+): { ok: true; text: string } | { ok: false; error: string; retryable: boolean } {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return {
+      ok: false,
+      error: 'Model returned an empty journal response.',
+      retryable: true,
+    };
+  }
+
+  if (isStoryEnvelopeLeakInJournal(rawText)) {
+    return {
+      ok: false,
+      error: 'Model returned story-format markers instead of a journal summary.',
+      retryable: true,
+    };
+  }
+
+  const cleaned = stripJournalMetaAffixes(rawText);
+  if (!cleaned) {
+    return {
+      ok: false,
+      error: 'Model returned no usable journal text.',
+      retryable: true,
+    };
+  }
+
+  if (isStoryEnvelopeLeakInJournal(cleaned)) {
+    return {
+      ok: false,
+      error: 'Model returned story-format markers instead of a journal summary.',
+      retryable: true,
+    };
+  }
+
+  return { ok: true, text: cleaned };
+}
+
+export function classifyJournalFailure(params: {
+  status?: number;
+  error?: unknown;
+  empty?: boolean;
+  invalid?: boolean;
+  reason?: string;
+  finishReason?: string | null;
+}): { retryable: boolean; reason: string } {
+  if (params.invalid) {
+    return {
+      retryable: true,
+      reason: sanitizeJournalErrorReason(
+        params.reason || 'Model returned invalid journal output.'
+      ),
+    };
+  }
+
+  if (params.empty) {
+    const emptyMsg =
+      params.finishReason === 'length'
+        ? 'Model hit its token limit before writing journal text.'
+        : 'Model returned an empty journal response.';
+    return {
+      retryable: true,
+      reason: sanitizeJournalErrorReason(params.reason || emptyMsg),
+    };
+  }
+
+  if (typeof params.status === 'number') {
+    const retryable = params.status === 408 || params.status === 429 || params.status >= 500;
+    const defaultStatusMsg =
+      params.status === 408
+        ? 'Journal request timed out (HTTP 408).'
+        : params.status === 429
+          ? 'Rate limited by provider (HTTP 429).'
+          : params.status >= 500
+            ? `Provider error (HTTP ${params.status}).`
+            : `Journal request failed (HTTP ${params.status}).`;
+    return {
+      retryable,
+      reason: sanitizeJournalErrorReason(params.reason || defaultStatusMsg),
+    };
+  }
+
+  const errObj = params.error as { name?: unknown; message?: unknown } | undefined;
+  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+  const errMsg =
+    typeof params.reason === 'string' && params.reason.trim()
+      ? params.reason
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : typeof params.error === 'string'
+          ? params.error
+          : '';
+
+  if (errName === 'AbortError' || errName === 'TimeoutError' || /timed?\s*out|aborted/i.test(errMsg)) {
+    return {
+      retryable: true,
+      reason: sanitizeJournalErrorReason(errMsg || 'Journal request timed out.'),
+    };
+  }
+
+  if (
+    params.error instanceof TypeError ||
+    /network|failed to fetch|fetch failed|econn|enotfound|socket|connection reset/i.test(errMsg)
+  ) {
+    return {
+      retryable: true,
+      reason: sanitizeJournalErrorReason(errMsg || 'Network error during journal update.'),
+    };
+  }
+
+  return {
+    retryable: false,
+    reason: sanitizeJournalErrorReason(errMsg || 'Journal update failed.'),
+  };
+}
+
+export interface ExecuteJournalRequestParams {
+  apiKey: string;
+  primaryModel: string;
+  fallbackModel?: string;
+  sessionId: string;
+  systemInstruction: string;
+  userPrompt: string;
+  promptCachingEnabled: boolean;
+  maxTokens?: number;
+  temperature?: number;
+  maxRetries?: number;
+  retryDelaysMs?: readonly number[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export type ExecuteJournalRequestResult =
+  | {
+      ok: true;
+      text: string;
+      finishReason: string | null;
+      modelUsed: string;
+      attempts: number;
+      usedFallback: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      retryable: boolean;
+      status?: number;
+      modelUsed: string;
+      attempts: number;
+      usedFallback: boolean;
+    };
+
+function defaultJournalSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function executeJournalRequestWithRetry(
+  params: ExecuteJournalRequestParams
+): Promise<ExecuteJournalRequestResult> {
+  const {
+    apiKey,
+    primaryModel,
+    fallbackModel,
+    sessionId,
+    systemInstruction,
+    userPrompt,
+    promptCachingEnabled,
+    maxTokens = JOURNAL_MAX_TOKENS,
+    temperature = 0.4,
+    maxRetries = 2,
+    retryDelaysMs = JOURNAL_DEFAULT_RETRY_DELAYS_MS,
+    timeoutMs = JOURNAL_DEFAULT_TIMEOUT_MS,
+    signal,
+    fetchFn = globalThis.fetch,
+    sleepFn = defaultJournalSleep,
+  } = params;
+
+  const cleanPrimary = primaryModel.trim();
+  const cleanFallback = (fallbackModel || '').trim();
+  const candidateModels =
+    cleanFallback && cleanFallback !== cleanPrimary
+      ? [cleanPrimary, cleanFallback]
+      : [cleanPrimary];
+
+  let totalAttempts = 0;
+  let lastError = 'Journal update failed.';
+  let lastRetryable = false;
+  let lastStatus: number | undefined;
+  let lastModelUsed = cleanPrimary;
+  let lastUsedFallback = false;
+
+  for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
+    const model = candidateModels[modelIdx];
+    const isFallback = modelIdx > 0;
+    const retriesForThisModel = isFallback ? Math.min(1, Math.max(0, maxRetries)) : Math.max(0, maxRetries);
+
+    for (let attempt = 0; attempt <= retriesForThisModel; attempt += 1) {
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          error: 'Journal update cancelled.',
+          retryable: true,
+          modelUsed: model,
+          attempts: totalAttempts,
+          usedFallback: isFallback,
+        };
+      }
+
+      totalAttempts += 1;
+      lastModelUsed = model;
+      lastUsedFallback = isFallback;
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = () => controller.abort();
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const timeoutHandle =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, timeoutMs)
+          : undefined;
+
+      try {
+        const requestConfig = buildJournalOpenRouterRequestConfig({
+          apiKey,
+          model,
+          sessionId,
+          systemInstruction,
+          userPrompt,
+          promptCachingEnabled,
+          maxTokens,
+          temperature,
+          signal: controller.signal,
+        });
+
+        const { response, retriedWithoutReasoning } = await fetchOpenRouterWithReasoningFallback(
+          requestConfig.url,
+          requestConfig.init,
+          fetchFn
+        );
+        if (!response.ok) {
+          const errPayload = (await response
+            .json()
+            .catch(() => ({}))) as OpenRouterChatCompletionResponse;
+          const classified = classifyJournalFailure({
+            status: response.status,
+            reason: errPayload?.error?.message,
+          });
+          lastError = classified.reason;
+          lastRetryable = retriedWithoutReasoning ? false : classified.retryable;
+          lastStatus = response.status;
+
+          if (!lastRetryable) {
+            break;
+          }
+        } else {
+          const data = (await response.json().catch(() => null)) as
+            | OpenRouterChatCompletionResponse
+            | null;
+          if (!data || typeof data !== 'object') {
+            const classified = classifyJournalFailure({
+              invalid: true,
+              reason: 'Provider returned unreadable JSON for journal update.',
+            });
+            lastError = classified.reason;
+            lastRetryable = retriedWithoutReasoning ? false : classified.retryable;
+            lastStatus = undefined;
+            if (!lastRetryable) {
+              break;
+            }
+          } else {
+            const choice = data.choices?.[0];
+            const finishReason = choice?.finish_reason ?? null;
+            const rawContent =
+              typeof choice?.message?.content === 'string' ? choice.message.content : '';
+
+            if (!rawContent.trim()) {
+              const classified = classifyJournalFailure({
+                empty: true,
+                finishReason,
+              });
+              lastError = classified.reason;
+              lastRetryable =
+                retriedWithoutReasoning && finishReason === 'length'
+                  ? false
+                  : classified.retryable;
+              lastStatus = undefined;
+              if (!lastRetryable) {
+                break;
+              }
+            } else {
+              const validated = validateJournalResponseText(rawContent);
+              if (validated.ok) {
+                return {
+                  ok: true,
+                  text: validated.text,
+                  finishReason,
+                  modelUsed: model,
+                  attempts: totalAttempts,
+                  usedFallback: isFallback,
+                };
+              }
+              lastError = sanitizeJournalErrorReason(validated.error);
+              lastRetryable = retriedWithoutReasoning ? false : validated.retryable;
+              lastStatus = undefined;
+              if (!lastRetryable) {
+                break;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const classified = classifyJournalFailure({
+          error: timedOut ? Object.assign(new Error('Journal request timed out.'), { name: 'TimeoutError' }) : err,
+        });
+        lastError = classified.reason;
+        lastRetryable = classified.retryable;
+        lastStatus = undefined;
+        if (!classified.retryable) {
+          break;
+        }
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+        signal?.removeEventListener('abort', onExternalAbort);
+      }
+
+      if (attempt < retriesForThisModel && lastRetryable && !signal?.aborted) {
+        const delayMs =
+          retryDelaysMs[Math.min(attempt, Math.max(0, retryDelaysMs.length - 1))] ?? 350;
+        await sleepFn(delayMs, signal);
+      }
+    }
+
+    // Never fall back to another model on authentication errors (401/403)
+    if (lastStatus === 401 || lastStatus === 403 || signal?.aborted) {
+      break;
+    }
+  }
+
+  return {
+    ok: false,
+    error: lastError,
+    retryable: lastRetryable,
+    ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+    modelUsed: lastModelUsed,
+    attempts: totalAttempts,
+    usedFallback: lastUsedFallback,
+  };
+}
+
+export function computeEffectiveJournalStatus(params: {
+  char: Pick<CharacterProfile, 'journalStatus' | 'journalLastMessageId'> | null | undefined;
+  messages: ChatMessage[];
+  contextWindowSize: number;
+  isUpdating?: boolean;
+}): JournalSyncStatus {
+  const { char, messages, contextWindowSize, isUpdating = false } = params;
+  if (!char) return 'ok';
+  if (isUpdating || char.journalStatus === 'pending') return 'pending';
+  if (char.journalStatus === 'failed') return 'failed';
+  if (char.journalStatus === 'stale') return 'stale';
+  if (contextWindowSize > 0) {
+    const nonHistory = messages.filter((m) => !m.isHistory);
+    const cutoffIndex = Math.max(0, nonHistory.length - contextWindowSize);
+    const outsideWindow = nonHistory.slice(0, cutoffIndex);
+    const lastSummarizedId = char.journalLastMessageId || 0;
+    if (outsideWindow.some((m) => (m.id ?? 0) > lastSummarizedId)) {
+      return 'stale';
+    }
+  }
+  return 'ok';
 }
 
 // --- Story Transcript Exporters (.md / .txt) ---
@@ -1451,6 +1986,7 @@ export function buildStoryGenerationRequestConfig(params: {
         stream: false,
         temperature,
         ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+        reasoning: OPENROUTER_DISABLE_REASONING,
         messages: [
           { role: 'system', content: systemContent },
           { role: 'user', content: userContent },
@@ -1508,6 +2044,7 @@ export function buildEditedStorySummaryRequestConfig(params: {
         stream: false,
         temperature,
         max_tokens: maxTokens,
+        reasoning: OPENROUTER_DISABLE_REASONING,
         messages: [
           { role: 'system', content: systemContent },
           { role: 'user', content: `Summarize this story:\n\n${storyText}` },

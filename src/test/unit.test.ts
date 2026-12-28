@@ -11,9 +11,18 @@ import {
   buildEditedStorySummaryRequestConfig,
   buildJournalOpenRouterRequestConfig,
   buildStoryGenerationRequestConfig,
+  classifyJournalFailure,
+  computeEffectiveJournalStatus,
+  executeJournalRequestWithRetry,
+  fetchOpenRouterWithReasoningFallback,
   getClampedCharacterHistory,
+  isReasoningUnsupportedError,
+  isStoryEnvelopeLeakInJournal,
+  normalizeJournalStatus,
   parseStoryEnvelopeResponse,
+  sanitizeJournalErrorReason,
   sanitizeStoredStoryFields,
+  validateJournalResponseText,
 } from '../utils/roleplayHelpers';
 import {
   insertDictationTranscript,
@@ -226,6 +235,7 @@ describe('prompt ordering, session_id routing, and cache_control breakpoints', (
     expect(journalReq.url).toBe('https://openrouter.ai/api/v1/chat/completions');
     expect(journalBody.session_id).toBe('dc_journal_1_abc');
     expect(journalBody.stream).toBe(false);
+    expect(journalBody.reasoning).toEqual({ enabled: false });
     expect(journalBody.messages[0].role).toBe('system');
     expect(journalBody.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
     expect(journalBody.messages[1].role).toBe('user');
@@ -240,6 +250,7 @@ describe('prompt ordering, session_id routing, and cache_control breakpoints', (
     });
     const storyBody = JSON.parse(String(storyReq.init.body));
     expect(storyBody.session_id).toBe('dc_story_1_xyz');
+    expect(storyBody.reasoning).toEqual({ enabled: false });
     expect(storyBody.messages[0].content[0].text.startsWith(STORY_ADAPTATION_SYSTEM_PROMPT)).toBe(
       true
     );
@@ -255,6 +266,401 @@ describe('prompt ordering, session_id routing, and cache_control breakpoints', (
     const preSummaryBody = JSON.parse(String(preSummaryReq.init.body));
     expect(preSummaryBody.session_id).toBe('dc_story_1_xyz');
     expect(preSummaryBody.max_tokens).toBe(320);
+    expect(preSummaryBody.reasoning).toEqual({ enabled: false });
     expect(preSummaryBody.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
   });
 });
+
+describe('journal resilience: pipeline separation, retries, fallback, and status', () => {
+  it('rejects <<<SUMMARY>>> / <<<END_STORY>>> markers in journal output instead of parsing them as stories', () => {
+    expect(isStoryEnvelopeLeakInJournal('She stayed.\n<<<END_STORY>>>')).toBe(true);
+    expect(isStoryEnvelopeLeakInJournal('<<<SUMMARY>>>\nShort recap.\n<<<END_SUMMARY>>>')).toBe(
+      true
+    );
+    expect(isStoryEnvelopeLeakInJournal('<<SUMMARY>>\nRecap.')).toBe(true);
+    expect(isStoryEnvelopeLeakInJournal('<<<END_STORY')).toBe(true);
+    expect(isStoryEnvelopeLeakInJournal('Vesper met Clara by the harbor and handed over the key.')).toBe(
+      false
+    );
+
+    const leaked = validateJournalResponseText(
+      'Story text\n<<<END_STORY>>>\n<<<SUMMARY>>>\nRecap.\n<<<END_SUMMARY>>>'
+    );
+    expect(leaked.ok).toBe(false);
+    if (!leaked.ok) {
+      expect(leaked.retryable).toBe(true);
+      expect(leaked.error).toMatch(/story-format markers/i);
+    }
+
+    const empty = validateJournalResponseText('   ');
+    expect(empty.ok).toBe(false);
+
+    const valid = validateJournalResponseText(
+      'Updated Story Journal:\nClara gave Vesper the brass key at midnight. He promised to guard it.'
+    );
+    expect(valid).toEqual({
+      ok: true,
+      text: 'Clara gave Vesper the brass key at midnight. He promised to guard it.',
+    });
+  });
+
+  it('sanitizes error reasons by stripping newlines/stacks and redacting keys', () => {
+    const raw =
+      'Error with Bearer secretToken123 and sk-1234567890abcdef\n    at line 42\n    at module';
+    const clean = sanitizeJournalErrorReason(raw);
+    expect(clean).not.toContain('secretToken123');
+    expect(clean).not.toContain('sk-1234567890abcdef');
+    expect(clean).not.toContain('\n');
+    expect(clean).toContain('Bearer [redacted]');
+    expect(clean).toContain('sk-[redacted]');
+
+    const longMsg = sanitizeJournalErrorReason('x'.repeat(240));
+    expect(longMsg.length).toBeLessThanOrEqual(160);
+  });
+
+  it('classifies transient vs non-transient journal failures accurately', () => {
+    expect(classifyJournalFailure({ status: 408 }).retryable).toBe(true);
+    expect(classifyJournalFailure({ status: 429 }).retryable).toBe(true);
+    expect(classifyJournalFailure({ status: 500 }).retryable).toBe(true);
+    expect(classifyJournalFailure({ status: 503 }).retryable).toBe(true);
+    expect(classifyJournalFailure({ empty: true, finishReason: 'length' }).retryable).toBe(true);
+    expect(classifyJournalFailure({ invalid: true, reason: 'Bad output' }).retryable).toBe(true);
+    expect(classifyJournalFailure({ error: new TypeError('Failed to fetch') }).retryable).toBe(
+      true
+    );
+    expect(
+      classifyJournalFailure({ error: Object.assign(new Error('Aborted'), { name: 'AbortError' }) })
+        .retryable
+    ).toBe(true);
+
+    expect(classifyJournalFailure({ status: 400 }).retryable).toBe(false);
+    expect(classifyJournalFailure({ status: 401 }).retryable).toBe(false);
+    expect(classifyJournalFailure({ status: 403 }).retryable).toBe(false);
+    expect(classifyJournalFailure({ status: 404 }).retryable).toBe(false);
+  });
+
+  it('retries bounded transient errors with backoff and preserves session_id and cache_control', async () => {
+    const delays: number[] = [];
+    const seenBodies: any[] = [];
+    let callCount = 0;
+
+    const result = await executeJournalRequestWithRetry({
+      apiKey: 'sk-test-key',
+      primaryModel: 'openrouter/free',
+      sessionId: 'dc_journal_42_sticky',
+      systemInstruction: 'Journal system prompt',
+      userPrompt: 'Events',
+      promptCachingEnabled: true,
+      maxRetries: 2,
+      retryDelaysMs: [10, 20],
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      fetchFn: async (_url, init) => {
+        callCount += 1;
+        seenBodies.push(JSON.parse(String(init?.body)));
+        if (callCount === 1) {
+          return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+            status: 429,
+          });
+        }
+        if (callCount === 2) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '<<<SUMMARY>>>leak<<<END_SUMMARY>>>' } }] }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: 'Clara and Vesper escaped the dockside warehouse safely.' },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.attempts).toBe(3);
+      expect(result.usedFallback).toBe(false);
+      expect(result.modelUsed).toBe('openrouter/free');
+      expect(result.text).toBe('Clara and Vesper escaped the dockside warehouse safely.');
+    }
+    expect(delays).toEqual([10, 20]);
+    for (const body of seenBodies) {
+      expect(body.session_id).toBe('dc_journal_42_sticky');
+      expect(body.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
+    }
+  });
+
+  it('uses fallbackSummaryModel after primary exhausts retries, but skips fallback on 401', async () => {
+    const modelsTried: string[] = [];
+    const fallbackResult = await executeJournalRequestWithRetry({
+      apiKey: 'sk-test-key',
+      primaryModel: 'primary/free',
+      fallbackModel: 'fallback/free',
+      sessionId: 'dc_journal_99',
+      systemInstruction: 'Sys',
+      userPrompt: 'Events',
+      promptCachingEnabled: true,
+      maxRetries: 1,
+      retryDelaysMs: [5],
+      sleepFn: async () => {},
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        modelsTried.push(body.model);
+        if (body.model === 'primary/free') {
+          return new Response(JSON.stringify({ error: { message: 'Overloaded' } }), {
+            status: 503,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Fallback summary succeeded.' }, finish_reason: 'stop' }],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    expect(modelsTried).toEqual(['primary/free', 'primary/free', 'fallback/free']);
+    expect(fallbackResult.ok).toBe(true);
+    if (fallbackResult.ok) {
+      expect(fallbackResult.usedFallback).toBe(true);
+      expect(fallbackResult.modelUsed).toBe('fallback/free');
+    }
+
+    const authModels: string[] = [];
+    const authResult = await executeJournalRequestWithRetry({
+      apiKey: 'sk-bad',
+      primaryModel: 'primary/free',
+      fallbackModel: 'fallback/free',
+      sessionId: 'dc_journal_99',
+      systemInstruction: 'Sys',
+      userPrompt: 'Events',
+      promptCachingEnabled: true,
+      maxRetries: 2,
+      sleepFn: async () => {},
+      fetchFn: async (_url, init) => {
+        authModels.push(JSON.parse(String(init?.body)).model);
+        return new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), {
+          status: 401,
+        });
+      },
+    });
+    expect(authModels).toEqual(['primary/free']);
+    expect(authResult.ok).toBe(false);
+  });
+
+  it('normalizes journal sync statuses and detects stale windows', () => {
+    expect(normalizeJournalStatus(undefined)).toBe('ok');
+    expect(normalizeJournalStatus('failed')).toBe('failed');
+    expect(normalizeJournalStatus('pending', { coercePendingToOk: true })).toBe('ok');
+    expect(normalizeJournalStatus('pending')).toBe('pending');
+
+    const messages = Array.from({ length: 14 }, (_, i) => ({
+      id: i + 1,
+      characterId: 1,
+      role: (i % 2 === 0 ? 'assistant' : 'user') as 'assistant' | 'user',
+      type: 'normal' as const,
+      content: `Line ${i + 1}`,
+      timestamp: 1000 + i,
+    }));
+
+    expect(
+      computeEffectiveJournalStatus({
+        char: { journalStatus: 'ok', journalLastMessageId: 0 },
+        messages,
+        contextWindowSize: 12,
+      })
+    ).toBe('stale');
+
+    expect(
+      computeEffectiveJournalStatus({
+        char: { journalStatus: 'ok', journalLastMessageId: 2 },
+        messages,
+        contextWindowSize: 12,
+      })
+    ).toBe('ok');
+
+    expect(
+      computeEffectiveJournalStatus({
+        char: { journalStatus: 'failed', journalLastMessageId: 2 },
+        messages,
+        contextWindowSize: 12,
+      })
+    ).toBe('failed');
+
+    expect(
+      computeEffectiveJournalStatus({
+        char: { journalStatus: 'failed', journalLastMessageId: 2 },
+        messages,
+        contextWindowSize: 12,
+        isUpdating: true,
+      })
+    ).toBe('pending');
+  });
+});
+
+describe('OpenRouter silent reasoning opt-out and single-retry fallback', () => {
+  it('identifies only 400/422 errors referencing reasoning', () => {
+    expect(
+      isReasoningUnsupportedError(400, { error: { message: "Unknown parameter: 'reasoning'" } })
+    ).toBe(true);
+    expect(
+      isReasoningUnsupportedError(
+        422,
+        JSON.stringify({ error: { message: 'Validation failed', metadata: { raw: 'reasoning unsupported' } } })
+      )
+    ).toBe(true);
+    expect(isReasoningUnsupportedError(400, { error: { message: 'Invalid model slug' } })).toBe(
+      false
+    );
+    expect(
+      isReasoningUnsupportedError(429, { error: { message: 'reasoning model rate limited' } })
+    ).toBe(false);
+    expect(
+      isReasoningUnsupportedError(500, { error: { message: 'reasoning backend error' } })
+    ).toBe(false);
+  });
+
+  it('retries exactly once without reasoning on 400/422 rejection and preserves other fields', async () => {
+    const sentBodies: Record<string, any>[] = [];
+    let calls = 0;
+
+    const { response, retriedWithoutReasoning } = await fetchOpenRouterWithReasoningFallback(
+      'https://openrouter.ai/api/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'provider/no-reasoning',
+          session_id: 'dc_chat_1_sticky',
+          stream: true,
+          reasoning: { enabled: false },
+          messages: [{ role: 'user', content: 'Hello' }],
+        }),
+      },
+      async (_url, init) => {
+        calls += 1;
+        sentBodies.push(JSON.parse(String(init?.body)));
+        if (calls === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "Unsupported parameter 'reasoning'" } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'Hi.' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    );
+
+    expect(retriedWithoutReasoning).toBe(true);
+    expect(response.ok).toBe(true);
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[0].reasoning).toEqual({ enabled: false });
+    expect('reasoning' in sentBodies[1]).toBe(false);
+    expect(sentBodies[1].session_id).toBe('dc_chat_1_sticky');
+  });
+
+  it('does not loop if the reasoning-omitted retry also fails with 400/422', async () => {
+    let calls = 0;
+    const { response, retriedWithoutReasoning } = await fetchOpenRouterWithReasoningFallback(
+      'https://openrouter.ai/api/v1/chat/completions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'provider/still-rejects',
+          reasoning: { enabled: false },
+          messages: [],
+        }),
+      },
+      async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({ error: { message: 'Invalid reasoning configuration' } }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    );
+
+    expect(calls).toBe(2);
+    expect(retriedWithoutReasoning).toBe(true);
+    expect(response.status).toBe(422);
+  });
+
+  it('does not retry on unrelated 400/422 or non-400/422 errors', async () => {
+    let calls = 0;
+    const result = await fetchOpenRouterWithReasoningFallback(
+      'https://openrouter.ai/api/v1/chat/completions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'provider/bad-key',
+          reasoning: { enabled: false },
+          messages: [],
+        }),
+      },
+      async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ error: { message: 'Context length exceeded' } }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    );
+
+    expect(calls).toBe(1);
+    expect(result.retriedWithoutReasoning).toBe(false);
+    expect(result.response.status).toBe(400);
+    // Body must remain readable by caller when not retried
+    const body = await result.response.json();
+    expect(body.error.message).toBe('Context length exceeded');
+  });
+
+  it('stops retrying journal requests without looping when reasoning-omitted retry returns empty with finish_reason length', async () => {
+    const sentBodies: Record<string, any>[] = [];
+    const result = await executeJournalRequestWithRetry({
+      apiKey: 'sk-test-key',
+      primaryModel: 'provider/reasoning-reject',
+      sessionId: 'dc_journal_77',
+      systemInstruction: 'Journal sys',
+      userPrompt: 'Events',
+      promptCachingEnabled: true,
+      maxRetries: 2,
+      retryDelaysMs: [5, 5],
+      sleepFn: async () => {},
+      fetchFn: async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)));
+        if (sentBodies.length === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Unknown parameter: reasoning' } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '' }, finish_reason: 'length' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[0].reasoning).toEqual({ enabled: false });
+    expect('reasoning' in sentBodies[1]).toBe(false);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toMatch(/token limit/i);
+    }
+  });
+});
+

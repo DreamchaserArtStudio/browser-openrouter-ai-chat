@@ -29,17 +29,20 @@ import {
 } from './types/chat';
 import {
   JOURNAL_MAX_TOKENS,
+  OPENROUTER_DISABLE_REASONING,
   STORY_EDITED_SUMMARIZE_THRESHOLD,
   buildDefaultStyleConfigs,
   buildDerivedCharacterName,
   buildEditedStorySummaryRequestConfig,
-  buildJournalOpenRouterRequestConfig,
   buildJournalSystemInstruction,
   buildJournalUserPrompt,
   buildStoryGenerationRequestConfig,
   capStorySummary,
+  computeEffectiveJournalStatus,
   downloadFileContent,
+  executeJournalRequestWithRetry,
   fetchDefaultSettingPresetsFromConfig,
+  fetchOpenRouterWithReasoningFallback,
   finalizeJournalText,
   formatCharacterHistoryForJournalTranscript,
   formatStoryTranscriptHeadersOnly,
@@ -58,6 +61,7 @@ import {
   isFreeModelId,
   migrateRemovedModelId,
   normalizeCustomSettingPresets,
+  normalizeJournalStatus,
   normalizeMemories,
   parseStoryEnvelopeResponse,
   parseSuggestionsResponse,
@@ -65,6 +69,7 @@ import {
   resolveCharacterSetting,
   resolveChatStyle,
   sanitizeExportFilename,
+  sanitizeJournalErrorReason,
   sanitizeStoredStoryFields,
   stripStoryDelimiterArtifacts,
   stripTrailingInnerThoughts,
@@ -90,6 +95,7 @@ export type {
   FailedTurnState,
   Gender,
   ImportMode,
+  JournalSyncStatus,
   OpenRouterChatCompletionResponse,
   OpenRouterChoice,
   OpenRouterChoiceMessage,
@@ -104,7 +110,7 @@ export type {
 } from './types/chat';
 export { FIELD_LIMITS } from './types/chat';
 
-// --- 2. IndexedDB Setup via Dexie (v12) ---
+// --- 2. IndexedDB Setup via Dexie (v13) ---
 class DarkChatDatabase extends Dexie {
   characters!: Table<CharacterProfile>;
   messages!: Table<ChatMessage>;
@@ -302,6 +308,33 @@ class DarkChatDatabase extends Dexie {
       personas: '++id, name, isDefault, createdAt',
       stories: '++id, chatId, characterSlug, updatedAt',
     });
+
+    this.version(13)
+      .stores({
+        characters: '++id, name, createdAt',
+        messages: '++id, characterId, role, type, timestamp',
+        customModels: '++id, &slug, createdAt',
+        personas: '++id, name, isDefault, createdAt',
+        stories: '++id, chatId, characterSlug, updatedAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('characters')
+          .toCollection()
+          .modify((char: any) => {
+            if (
+              char.journalStatus !== 'ok' &&
+              char.journalStatus !== 'pending' &&
+              char.journalStatus !== 'failed' &&
+              char.journalStatus !== 'stale'
+            ) {
+              char.journalStatus = 'ok';
+            }
+            if (typeof char.lastJournalError !== 'string') {
+              char.lastJournalError = '';
+            }
+          });
+      });
   }
 }
 
@@ -577,6 +610,8 @@ const DEFAULT_CHARACTER: Omit<CharacterProfile, 'id'> = {
   chatStyle: DEFAULT_CHAT_STYLE,
   journal: '',
   journalLastMessageId: 0,
+  journalStatus: 'ok',
+  lastJournalError: '',
   createdAt: Date.now(),
 };
 
@@ -917,6 +952,10 @@ export default function App() {
       localStorage.getItem('dc_summary_model') || localStorage.getItem('journalSummaryModel')
     )
   );
+  const [fallbackSummaryModel, setFallbackSummaryModel] = useState(() => {
+    const saved = (localStorage.getItem('dc_fallback_summary_model') || '').trim();
+    return saved ? migrateRemovedModelId(saved) : '';
+  });
   const [storyGenerationModel, setStoryGenerationModel] = useState(() =>
     migrateRemovedModelId(
       localStorage.getItem('dc_story_generation_model') ||
@@ -984,6 +1023,7 @@ export default function App() {
   const [journalDraft, setJournalDraft] = useState('');
   const [isEditingJournal, setIsEditingJournal] = useState(false);
   const [isUpdatingJournal, setIsUpdatingJournal] = useState(false);
+  const [journalUpdatingCharId, setJournalUpdatingCharId] = useState<number | null>(null);
   const [journalStatus, setJournalStatus] = useState('');
 
   // Suggested Replies State
@@ -1078,6 +1118,7 @@ export default function App() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const transcriptScrollRef = useRef<HTMLElement>(null);
   const chatTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const activeCharCardRef = useRef<HTMLDivElement>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
   const suggestionAbortRef = useRef<AbortController | null>(null);
   const journalUpdatingCharIdRef = useRef<number | null>(null);
@@ -1156,6 +1197,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('dc_summary_model', summaryModel);
   }, [summaryModel]);
+
+  useEffect(() => {
+    localStorage.setItem('dc_fallback_summary_model', fallbackSummaryModel);
+  }, [fallbackSummaryModel]);
 
   useEffect(() => {
     localStorage.setItem('dc_story_generation_model', storyGenerationModel);
@@ -1320,6 +1365,13 @@ export default function App() {
                   isWithChats && typeof rawChar.journalUpdatedAt === 'number'
                     ? rawChar.journalUpdatedAt
                     : undefined,
+                journalStatus: isWithChats
+                  ? normalizeJournalStatus(rawChar.journalStatus, { coercePendingToOk: true })
+                  : 'ok',
+                lastJournalError:
+                  isWithChats && rawChar.journalStatus === 'failed'
+                    ? sanitizeJournalErrorReason(rawChar.lastJournalError)
+                    : '',
                 createdAt: Date.now() + i,
               })) as number;
 
@@ -1607,6 +1659,15 @@ export default function App() {
       setCharSearchQuery('');
     }
   }, [isDrawerOpen, isCharModalOpen, confirmDialog]);
+
+  // Center the active character card only when the Characters modal opens
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    const el = activeCharCardRef.current;
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', behavior: 'auto' });
+    }
+  }, [isDrawerOpen]);
 
   const showDictationError = useCallback((message: string) => {
     if (dictationErrorTimeoutRef.current !== null) {
@@ -1947,6 +2008,10 @@ export default function App() {
       setSummaryModel(FREE_MODELS[0].id);
     }
 
+    if (fallbackSummaryModel === target.slug) {
+      setFallbackSummaryModel('');
+    }
+
     if (storyGenerationModel === target.slug) {
       setStoryGenerationModel(FREE_MODELS[0].id);
     }
@@ -2014,10 +2079,17 @@ export default function App() {
     }
 
     journalUpdatingCharIdRef.current = charId;
+    setJournalUpdatingCharId(charId);
     setIsUpdatingJournal(true);
     if (!silent) {
       setJournalStatus(`Updating journal via ${activeSummaryModel}...`);
     }
+
+    // Persist pending state without overwriting existing journal text or watermark
+    await db.characters.update(charId, { journalStatus: 'pending' });
+    setCharacters((prev) =>
+      prev.map((c) => (c.id === charId ? { ...c, journalStatus: 'pending' } : c))
+    );
 
     const charPersona: UserPersona =
       (char.personaId !== undefined
@@ -2058,10 +2130,25 @@ export default function App() {
     );
     const journalSessionId = getOrCreateCharacterJournalSessionId(charId);
 
+    const recordJournalFailure = async (rawReason: unknown) => {
+      const sanitizedReason = sanitizeJournalErrorReason(rawReason);
+      await db.characters.update(charId, {
+        journalStatus: 'failed',
+        lastJournalError: sanitizedReason,
+      });
+      await refreshCharactersState();
+      if (!silent) {
+        setJournalStatus(`Journal update failed: ${sanitizedReason}`);
+      } else {
+        console.warn('Background auto-journal update failed:', sanitizedReason);
+      }
+    };
+
     try {
-      const requestConfig = buildJournalOpenRouterRequestConfig({
+      const requestResult = await executeJournalRequestWithRetry({
         apiKey,
-        model: activeSummaryModel,
+        primaryModel: activeSummaryModel,
+        fallbackModel: fallbackSummaryModel,
         sessionId: journalSessionId,
         systemInstruction: journalSystemInstruction,
         userPrompt: userPromptContent,
@@ -2070,48 +2157,32 @@ export default function App() {
         temperature: 0.4,
       });
 
-      const response = await fetch(requestConfig.url, requestConfig.init);
-
-      if (!response.ok) {
-        const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
-        throw new Error(errData.error?.message || `Journal update failed (${response.status})`);
+      if (!requestResult.ok) {
+        await recordJournalFailure(requestResult.error);
+        return;
       }
-
-      const data = (await response.json()) as OpenRouterChatCompletionResponse;
-      const choice = data.choices?.[0];
-      const messageObj = choice?.message;
-      const rawUpdatedNarrative =
-        typeof messageObj?.content === 'string' ? messageObj.content.trim() : '';
 
       if (forceFull) {
         console.debug('[Journal Rebuild Trace] (a) raw OpenRouter response:', {
-          model: activeSummaryModel,
-          finishReason: choice?.finish_reason ?? null,
-          length: rawUpdatedNarrative.length,
-          tail: rawUpdatedNarrative.slice(-40),
+          model: requestResult.modelUsed,
+          usedFallback: requestResult.usedFallback,
+          attempts: requestResult.attempts,
+          finishReason: requestResult.finishReason,
+          length: requestResult.text.length,
+          tail: requestResult.text.slice(-40),
         });
       }
 
-      if (!rawUpdatedNarrative) {
-        const reasonHint =
-          choice?.finish_reason === 'length'
-            ? ' The model hit its token limit during reasoning before writing final output.'
-            : ' The model returned an empty response.';
-        throw new Error(
-          `No journal text returned by ${activeSummaryModel}.${reasonHint} Try selecting a different Summary Model in Settings or Models.`
-        );
-      }
-
-      const updatedNarrative = await finalizeJournalText(rawUpdatedNarrative, {
+      const updatedNarrative = await finalizeJournalText(requestResult.text, {
         maxLength: FIELD_LIMITS.storyJournal,
         apiKey,
-        model: activeSummaryModel,
+        model: requestResult.modelUsed,
         sessionId: journalSessionId,
         promptCachingEnabled,
         charName: char.name,
         personaName: charPersona.name,
         requireCompleteSentence: true,
-        truncatedByTokenLimit: choice?.finish_reason === 'length',
+        truncatedByTokenLimit: requestResult.finishReason === 'length',
       });
 
       if (forceFull) {
@@ -2122,9 +2193,10 @@ export default function App() {
       }
 
       if (!updatedNarrative) {
-        throw new Error(
-          `No usable journal text returned by ${activeSummaryModel}. Try selecting a different Summary Model in Settings or Models.`
+        await recordJournalFailure(
+          `No usable journal text returned by ${requestResult.modelUsed}.`
         );
+        return;
       }
 
       const highestMsgId = targetMessages.reduce(
@@ -2145,6 +2217,8 @@ export default function App() {
         journal: updatedNarrative,
         journalLastMessageId: highestMsgId,
         journalUpdatedAt: Date.now(),
+        journalStatus: 'ok',
+        lastJournalError: '',
       });
 
       await refreshCharactersState();
@@ -2153,16 +2227,14 @@ export default function App() {
         setIsEditingJournal(false);
       }
       if (!silent) {
-        setJournalStatus(`Journal updated using ${activeSummaryModel}.`);
+        const fallbackNote = requestResult.usedFallback ? ' (fallback model)' : '';
+        setJournalStatus(`Journal updated using ${requestResult.modelUsed}${fallbackNote}.`);
       }
     } catch (err: any) {
-      if (!silent) {
-        setJournalStatus(err?.message || 'Could not update journal.');
-      } else {
-        console.warn('Background auto-journal update failed:', err);
-      }
+      await recordJournalFailure(err?.message || 'Could not update journal.');
     } finally {
       journalUpdatingCharIdRef.current = null;
+      setJournalUpdatingCharId(null);
       setIsUpdatingJournal(false);
     }
   };
@@ -2186,6 +2258,8 @@ export default function App() {
         ? { journalLastMessageId: latestMsgId }
         : {}),
       journalUpdatedAt: Date.now(),
+      journalStatus: 'ok',
+      lastJournalError: '',
     });
     await refreshCharactersState();
     setJournalDraft(cleaned);
@@ -2255,27 +2329,31 @@ export default function App() {
       char.id !== undefined ? getOrCreateCharacterSessionId(char.id) : undefined;
 
     try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${apiKey.trim()}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': window.location.origin,
-          'X-Title': 'Dark Chat',
-        },
-        body: JSON.stringify({
-          model: storyModel,
-          ...(sessionId ? { session_id: sessionId } : {}),
-          stream: false,
-          temperature: 0.6,
-          max_tokens: 2400,
-          messages: [
-            { role: 'system', content: MODEL_PROMPTS.SUGGESTED_REPLIES_SYSTEM_PROMPT },
-            { role: 'user', content: userContent },
-          ],
-        }),
-      });
+      const { response } = await fetchOpenRouterWithReasoningFallback(
+        'https://openrouter.ai/api/v1/chat/completions',
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${apiKey.trim()}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': window.location.origin,
+            'X-Title': 'Dark Chat',
+          },
+          body: JSON.stringify({
+            model: storyModel,
+            ...(sessionId ? { session_id: sessionId } : {}),
+            stream: false,
+            temperature: 0.6,
+            max_tokens: 2400,
+            reasoning: OPENROUTER_DISABLE_REASONING,
+            messages: [
+              { role: 'system', content: MODEL_PROMPTS.SUGGESTED_REPLIES_SYSTEM_PROMPT },
+              { role: 'user', content: userContent },
+            ],
+          }),
+        }
+      );
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => '');
@@ -2415,22 +2493,26 @@ export default function App() {
     const sessionId = getOrCreateCharacterSessionId(targetCharId);
 
     try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey.trim()}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': window.location.origin,
-          'X-Title': 'Dark Chat',
-        },
-        body: JSON.stringify({
-          model: activeChatModel,
-          session_id: sessionId,
-          stream: true,
-          temperature: 0.85,
-          messages: apiMessages,
-        }),
-      });
+      const { response } = await fetchOpenRouterWithReasoningFallback(
+        'https://openrouter.ai/api/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey.trim()}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': window.location.origin,
+            'X-Title': 'Dark Chat',
+          },
+          body: JSON.stringify({
+            model: activeChatModel,
+            session_id: sessionId,
+            stream: true,
+            temperature: 0.85,
+            reasoning: OPENROUTER_DISABLE_REASONING,
+            messages: apiMessages,
+          }),
+        }
+      );
 
       if (!response.ok) {
         const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
@@ -2980,6 +3062,8 @@ export default function App() {
       journal: charJournal,
       journalLastMessageId: 0,
       journalUpdatedAt: activeChar.journalUpdatedAt,
+      journalStatus: 'ok',
+      lastJournalError: '',
       createdAt: Date.now(),
     })) as number;
 
@@ -4000,6 +4084,7 @@ export default function App() {
         exportedAt: new Date().toISOString(),
         styleConfigs,
         summaryModel,
+        fallbackSummaryModel,
         storyGenerationModel,
         suggestionsEnabled,
         contextWindowSize,
@@ -4100,6 +4185,8 @@ export default function App() {
           journal: '',
           journalLastMessageId: 0,
           journalUpdatedAt: undefined,
+          journalStatus: 'ok' as const,
+          lastJournalError: '',
         };
       });
 
@@ -4524,7 +4611,10 @@ export default function App() {
           userContent,
           promptCachingEnabled,
         });
-        const response = await fetch(requestConfig.url, requestConfig.init);
+        const { response } = await fetchOpenRouterWithReasoningFallback(
+          requestConfig.url,
+          requestConfig.init
+        );
         if (!response.ok) {
           const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
           throw new Error(
@@ -4554,7 +4644,10 @@ export default function App() {
           storyText: storyTextToSummarize,
           promptCachingEnabled,
         });
-        const response = await fetch(requestConfig.url, requestConfig.init);
+        const { response } = await fetchOpenRouterWithReasoningFallback(
+          requestConfig.url,
+          requestConfig.init
+        );
         if (!response.ok) {
           const errData = (await response.json().catch(() => ({}))) as OpenRouterChatCompletionResponse;
           throw new Error(
@@ -5151,6 +5244,15 @@ export default function App() {
         if (importedSummaryModel) setSummaryModel(importedSummaryModel);
       }
 
+      if (typeof data.fallbackSummaryModel === 'string') {
+        const rawFallback = data.fallbackSummaryModel.trim();
+        const importedFallbackModel = rawFallback ? migrateRemovedModelId(rawFallback) : '';
+        if (importedFallbackModel) {
+          await ensureModelAvailable(importedFallbackModel);
+        }
+        setFallbackSummaryModel(importedFallbackModel);
+      }
+
       const rawImportedStoryCandidate =
         data.storyGenerationModel ?? data.storyModel ?? data.storyCreationModel;
       if (rawImportedStoryCandidate) {
@@ -5217,6 +5319,13 @@ export default function App() {
             typeof charWithoutId.journalUpdatedAt === 'number'
               ? charWithoutId.journalUpdatedAt
               : undefined,
+          journalStatus: normalizeJournalStatus(charWithoutId.journalStatus, {
+            coercePendingToOk: true,
+          }),
+          lastJournalError:
+            charWithoutId.journalStatus === 'failed'
+              ? sanitizeJournalErrorReason(charWithoutId.lastJournalError)
+              : '',
           createdAt: charWithoutId.createdAt || Date.now(),
         })) as number;
 
@@ -5583,6 +5692,13 @@ export default function App() {
             includeChats && typeof charWithoutId.journalUpdatedAt === 'number'
               ? charWithoutId.journalUpdatedAt
               : undefined,
+          journalStatus: includeChats
+            ? normalizeJournalStatus(charWithoutId.journalStatus, { coercePendingToOk: true })
+            : 'ok',
+          lastJournalError:
+            includeChats && charWithoutId.journalStatus === 'failed'
+              ? sanitizeJournalErrorReason(charWithoutId.lastJournalError)
+              : '',
           createdAt: Date.now(),
         })) as number;
 
@@ -5818,6 +5934,20 @@ export default function App() {
     contextWindowSize === 0 ? messages.length : Math.min(messages.length, contextWindowSize);
   const activeCharHistory = getClampedCharacterHistory(activeChar?.history);
   const currentEffectiveJournal = getEffectiveStoryJournal(activeChar);
+  const activeChatMessageCount =
+    activeChar?.id !== undefined
+      ? (charMessageCounts[activeChar.id] ?? messages.length)
+      : 0;
+  const effectiveJournalStatus = computeEffectiveJournalStatus({
+    char: activeChar,
+    messages,
+    contextWindowSize,
+    isUpdating: isUpdatingJournal && journalUpdatingCharId === activeChar?.id,
+  });
+  const activeJournalError =
+    activeChar?.lastJournalError && effectiveJournalStatus === 'failed'
+      ? sanitizeJournalErrorReason(activeChar.lastJournalError)
+      : '';
 
   useEffect(() => {
     if (!isJournalModalOpen || !activeChar) return;
@@ -5840,7 +5970,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setIsDrawerOpen(true)}
-            aria-label={`Characters (${characters.length})`}
+            aria-label="Characters"
             title="Characters"
             className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 bg-dc-bg hover:bg-dc-burgundy/40 text-dc-ink rounded-lg border border-dc-gold/35 hover:border-dc-gold/70 text-xs font-medium shrink-0 transition-colors"
           >
@@ -5858,9 +5988,6 @@ export default function App() {
               />
             </svg>
             <span className="hidden sm:inline">Characters</span>
-            <span className="px-1.5 py-px bg-dc-burgundy text-dc-gold rounded text-[10px] font-semibold">
-              {characters.length}
-            </span>
           </button>
 
           <button
@@ -5878,15 +6005,73 @@ export default function App() {
               {activeChar?.name || 'Loading...'}
             </h1>
             {activeChar && (
-              <span className="px-1.5 py-0.5 rounded bg-dc-burgundy/60 border border-dc-gold/30 text-[10px] font-medium text-dc-gold shrink-0">
-                {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
-              </span>
+              <>
+                <span className="px-1.5 py-0.5 rounded bg-dc-burgundy/60 border border-dc-gold/30 text-[10px] font-medium text-dc-gold shrink-0">
+                  {MODEL_PROMPTS.STYLE_PRESETS[activeStyleId].label}
+                </span>
+                <span
+                  aria-label={`${activeChatMessageCount} ${activeChatMessageCount === 1 ? 'message' : 'messages'}`}
+                  title={`${activeChatMessageCount} ${activeChatMessageCount === 1 ? 'message' : 'messages'} in this chat`}
+                  className="px-1.5 py-0.5 rounded bg-dc-bg border border-dc-gold/30 text-[10px] font-semibold text-dc-ink/85 tabular-nums shrink-0"
+                >
+                  {activeChatMessageCount}
+                </span>
+              </>
             )}
           </button>
         </div>
 
-        {/* Right Controls: Hamburger Menu */}
-        <div className="flex items-center shrink-0">
+        {/* Right Controls: Conditional Journal Status Badge + Hamburger Menu */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activeChar && effectiveJournalStatus !== 'ok' && (
+            <div className="flex items-center gap-1 shrink-0">
+              {effectiveJournalStatus === 'failed' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={openJournalModal}
+                    title={activeJournalError || 'Journal update failed. Open Journal to inspect.'}
+                    aria-label="Journal update failed — open Journal"
+                    className="px-2 py-1 rounded-lg bg-dc-burgundy/70 hover:bg-dc-burgundy border border-dc-crimson/80 text-[10px] font-medium text-dc-gold shrink-0 transition-colors"
+                  >
+                    <span className="sm:hidden">Journal!</span>
+                    <span className="hidden sm:inline">Journal failed</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isUpdatingJournal || !apiKey.trim()}
+                    onClick={() =>
+                      generateOrUpdateJournal(activeChar, messages, { forceFull: false })
+                    }
+                    aria-label="Retry journal update"
+                    title="Retry updating journal from new events"
+                    className="px-2 py-1 rounded-lg bg-dc-bg hover:bg-dc-gold/15 disabled:opacity-40 border border-dc-gold/60 text-[10px] font-semibold text-dc-gold shrink-0 transition-colors"
+                  >
+                    Retry
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={openJournalModal}
+                  aria-label={
+                    effectiveJournalStatus === 'pending'
+                      ? 'Journal updating — open Journal'
+                      : 'Journal stale — open Journal'
+                  }
+                  title={
+                    effectiveJournalStatus === 'pending'
+                      ? 'Story Journal is updating…'
+                      : 'Newer events are outside the context window. Open Journal to update.'
+                  }
+                  className="px-2 py-1 rounded-lg bg-dc-bg/90 hover:bg-dc-burgundy/40 border border-dc-gold/40 text-[10px] font-medium text-dc-gold/90 shrink-0 transition-colors"
+                >
+                  {effectiveJournalStatus === 'pending' ? 'Syncing…' : 'Stale'}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="relative">
             <button
               type="button"
@@ -7008,9 +7193,17 @@ export default function App() {
             {/* Sticky Header & Search */}
             <div className="shrink-0 bg-dc-surface border-b border-dc-burgundy/80">
               <div className="px-4 py-3.5 flex items-center justify-between gap-2">
-                <h2 className="font-semibold text-sm text-dc-gold uppercase tracking-wider">
-                  Characters
-                </h2>
+                <div className="flex items-center gap-2 min-w-0">
+                  <h2 className="font-semibold text-sm text-dc-gold uppercase tracking-wider">
+                    Characters
+                  </h2>
+                  <span
+                    aria-label={`${characters.length} ${characters.length === 1 ? 'character' : 'characters'}`}
+                    className="px-1.5 py-px bg-dc-burgundy text-dc-gold border border-dc-gold/30 rounded text-[10px] font-semibold tabular-nums shrink-0"
+                  >
+                    {characters.length}
+                  </span>
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -7097,6 +7290,7 @@ export default function App() {
                   return (
                     <div
                       key={char.id}
+                      ref={isSelected ? activeCharCardRef : undefined}
                       className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border transition-colors ${
                         isSelected
                           ? 'bg-dc-burgundy/45 border-dc-gold/75 text-white'
@@ -7178,12 +7372,36 @@ export default function App() {
         <div className="dc-modal-screen">
           <div className="dc-modal-header">
             <div className="min-w-0">
-              <h2 className="font-semibold text-base text-dc-gold truncate">
-                Journal — {activeChar.name}
+              <h2 className="font-semibold text-base text-dc-gold truncate flex items-center gap-2">
+                <span className="truncate">Journal — {activeChar.name}</span>
+                <span
+                  aria-label={`Journal status: ${effectiveJournalStatus}`}
+                  className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide border ${
+                    effectiveJournalStatus === 'failed'
+                      ? 'bg-dc-burgundy/80 border-dc-crimson text-dc-gold'
+                      : effectiveJournalStatus === 'pending'
+                        ? 'bg-dc-gold/15 border-dc-gold/60 text-dc-gold'
+                        : effectiveJournalStatus === 'stale'
+                          ? 'bg-dc-bg border-dc-gold/40 text-dc-gold/85'
+                          : 'bg-dc-bg border-dc-gold/30 text-dc-ink/80'
+                  }`}
+                >
+                  {effectiveJournalStatus === 'failed'
+                    ? 'Failed'
+                    : effectiveJournalStatus === 'pending'
+                      ? 'Updating'
+                      : effectiveJournalStatus === 'stale'
+                        ? 'Stale'
+                        : 'Synced'}
+                </span>
               </h2>
               <p className="text-[11px] text-dc-ink/70 truncate">
                 Summary model: <span className="text-dc-gold">{summaryModel}</span> • Window:{' '}
-                {activeWindowCount} of {messages.length} msgs • Journal:{' '}
+                {activeWindowCount} of {messages.length} msgs • Watermark:{' '}
+                {(activeChar.journalLastMessageId ?? 0) > 0
+                  ? `msg #${activeChar.journalLastMessageId}`
+                  : 'none'}{' '}
+                • Journal:{' '}
                 <FieldCharCounter
                   length={currentEffectiveJournal.length}
                   max={FIELD_LIMITS.storyJournal}
@@ -7200,6 +7418,31 @@ export default function App() {
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 pb-6 space-y-4 max-w-2xl w-full mx-auto">
+            {effectiveJournalStatus === 'failed' && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-dc-burgundy/60 border border-dc-crimson rounded-xl text-xs text-dc-ink"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-dc-gold">Last journal update failed</p>
+                  <p className="text-[11px] text-dc-ink/85 break-words [overflow-wrap:anywhere]">
+                    {activeJournalError || 'The previous journal update did not complete.'}{' '}
+                    Existing journal text and watermark were preserved.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isUpdatingJournal || !apiKey.trim()}
+                  onClick={() =>
+                    generateOrUpdateJournal(activeChar, messages, { forceFull: false })
+                  }
+                  className="dc-btn-primary px-3 py-1.5 text-xs font-semibold shrink-0"
+                >
+                  {isUpdatingJournal ? 'Updating...' : 'Retry Update'}
+                </button>
+              </div>
+            )}
+
             {/* 1. Journal Display or Editor */}
             {isEditingJournal ? (
               <div className="space-y-3">
@@ -7329,7 +7572,17 @@ export default function App() {
                 Using summary model:{' '}
                 <span className="font-mono text-dc-gold">
                   {getModelDisplayName(summaryModel, customModels)}
-                </span>{' '}
+                </span>
+                {fallbackSummaryModel && fallbackSummaryModel !== summaryModel ? (
+                  <>
+                    {' '}
+                    (fallback:{' '}
+                    <span className="font-mono text-dc-gold">
+                      {getModelDisplayName(fallbackSummaryModel, customModels)}
+                    </span>
+                    )
+                  </>
+                ) : null}{' '}
                 (changeable in Models or Settings).
               </p>
             </div>
@@ -8750,6 +9003,39 @@ export default function App() {
                     </optgroup>
                   )}
                 </select>
+
+                <div className="mt-3">
+                  <label
+                    htmlFor="dc-fallback-summary-model"
+                    className="block text-xs text-dc-ink/80 mb-1"
+                  >
+                    Fallback Summary Model (Optional)
+                  </label>
+                  <select
+                    id="dc-fallback-summary-model"
+                    value={fallbackSummaryModel}
+                    onChange={(e) => setFallbackSummaryModel(e.target.value)}
+                    className="dc-input-dark"
+                  >
+                    <option value="">None (use Summary Model only)</option>
+                    <optgroup label="Built-in Free Models">
+                      {FREE_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {customModels.length > 0 && (
+                      <optgroup label="My Custom Models">
+                        {customModels.map((cm) => (
+                          <option key={cm.id ?? cm.slug} value={cm.slug}>
+                            {cm.label ? `${cm.label} (${cm.slug})` : cm.slug}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
               </div>
 
               {/* Story Generation Model Selector */}

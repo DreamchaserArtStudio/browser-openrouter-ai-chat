@@ -329,4 +329,198 @@ describe('Dexie stories backup export and import flows', () => {
     const afterSetupOnly = await withTestDb((db) => db.stories.toArray());
     expect(afterSetupOnly).toEqual(beforeSetupOnly);
   });
+
+  it('preserves prior journal text and watermark in Dexie when a journal update fails', async () => {
+    localStorage.setItem('dc_defaults_seeded', 'true');
+    localStorage.setItem('dc_api_key', 'sk-test-local-only');
+    localStorage.setItem('dc_context_window_size', '0');
+
+    const { charId, existingJournal } = await withTestDb(async (db) => {
+      const personaId = (await db.personas.add({
+        name: 'Clara',
+        gender: 'Female',
+        personality: 'Sharp',
+        appearance: 'Coat',
+        isDefault: true,
+        createdAt: 1000,
+      })) as number;
+
+      const text = 'Existing canon journal entry before failure.';
+      const charId = (await db.characters.add({
+        name: 'Vesper',
+        gender: 'Male',
+        personality: 'Brooding',
+        appearance: 'Tall',
+        setting: 'Harbor',
+        greeting: 'First line.',
+        journal: text,
+        journalLastMessageId: 1,
+        journalUpdatedAt: 1500,
+        journalStatus: 'ok',
+        lastJournalError: '',
+        chatStyle: 'dark',
+        personaId,
+        createdAt: 1000,
+      })) as number;
+
+      await db.messages.add({
+        id: 1,
+        characterId: charId,
+        role: 'assistant',
+        type: 'normal',
+        content: 'First line.',
+        timestamp: 1100,
+      });
+      await db.messages.add({
+        id: 2,
+        characterId: charId,
+        role: 'user',
+        type: 'normal',
+        content: 'Second line to summarize.',
+        timestamp: 1200,
+      });
+
+      return { charId, existingJournal: text };
+    });
+
+    let openRouterCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('default-setting-presets.json') || url.includes('default-characters.json')) {
+        return new Response('[]', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+        openRouterCalls += 1;
+        return new Response(
+          JSON.stringify({ error: { message: 'Upstream 503 with sk-1234567890abcdef' } }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected network call: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await screen.findByText('First line.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open menu' }));
+    fireEvent.click(screen.getByRole('button', { name: /Journal/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Update from New Events' }));
+
+    await screen.findByText(/Last journal update failed/i, {}, { timeout: 4000 });
+    expect(openRouterCalls).toBe(3);
+    await waitFor(async () => {
+      const char = await withTestDb((db) => db.characters.get(charId));
+      expect(char?.journal).toBe(existingJournal);
+      expect(char?.journalLastMessageId).toBe(1);
+      expect(char?.journalUpdatedAt).toBe(1500);
+      expect(char?.journalStatus).toBe('failed');
+      expect(char?.lastJournalError).toContain('Upstream 503');
+      expect(char?.lastJournalError).not.toContain('sk-1234567890abcdef');
+    });
+  });
+
+  it('round-trips journal status metadata and fallbackSummaryModel safely while defaulting legacy backups', async () => {
+    localStorage.setItem('dc_defaults_seeded', 'true');
+    localStorage.setItem('dc_api_key', 'sk-test-local-only');
+    localStorage.setItem('dc_fallback_summary_model', 'openrouter/free');
+
+    await withTestDb(async (db) => {
+      const personaId = (await db.personas.add({
+        name: 'Clara',
+        gender: 'Female',
+        personality: 'Sharp',
+        appearance: 'Coat',
+        isDefault: true,
+        createdAt: 1000,
+      })) as number;
+
+      const charId = (await db.characters.add({
+        name: 'Vesper',
+        gender: 'Male',
+        personality: 'Brooding',
+        appearance: 'Tall',
+        setting: 'Harbor',
+        greeting: 'Still here.',
+        journal: 'Canon summary.',
+        journalLastMessageId: 1,
+        journalUpdatedAt: 2000,
+        journalStatus: 'failed',
+        lastJournalError: 'Rate limited Bearer mySecretTok',
+        chatStyle: 'dark',
+        personaId,
+        createdAt: 1000,
+      })) as number;
+
+      await db.messages.add({
+        id: 1,
+        characterId: charId,
+        role: 'assistant',
+        type: 'normal',
+        content: 'Still here.',
+        timestamp: 1100,
+      });
+    });
+
+    render(<App />);
+    await screen.findByText('Still here.');
+
+    await openExportImportModal('export');
+    const exported = await captureDownloadedJson(() => {
+      fireEvent.click(screen.getByRole('button', { name: /Download Full Backup/i }));
+    });
+    expect(exported.fallbackSummaryModel).toBe('openrouter/free');
+
+    // Restore a backup containing a failed character (sanitizing secret) and a pending character (coerced to ok)
+    fireEvent.click(screen.getByRole('button', { name: /^Import$/i }));
+    const fileInput = document.querySelector('input[type="file"][accept*=".json"]') as HTMLInputElement;
+    attachMockFile(fileInput, 'journal-status-backup.json', {
+      ...exported,
+      characters: [
+        exported.characters[0],
+        {
+          ...exported.characters[0],
+          id: 777,
+          name: 'PendingChar',
+          journalStatus: 'pending',
+          lastJournalError: 'should clear',
+        },
+        {
+          id: 888,
+          name: 'LegacyNoStatus',
+          gender: 'Female',
+          personality: 'Calm',
+          appearance: 'Cloak',
+          setting: 'Inn',
+          greeting: 'Welcome.',
+          createdAt: 3000,
+        },
+      ],
+    });
+
+    await screen.findByText('File Summary');
+    fireEvent.click(screen.getByRole('button', { name: 'Restore Full Backup' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Replace Library' }));
+
+    await waitFor(async () => {
+      const chars = await withTestDb((db) => db.characters.toArray());
+      const vesper = chars.find((c) => c.name === 'Vesper');
+      const pending = chars.find((c) => c.name === 'PendingChar');
+      const legacy = chars.find((c) => c.name === 'LegacyNoStatus');
+
+      expect(vesper?.journalStatus).toBe('failed');
+      expect(vesper?.lastJournalError).toBe('Rate limited Bearer [redacted]');
+      expect(vesper?.journal).toBe('Canon summary.');
+
+      expect(pending?.journalStatus).toBe('ok');
+      expect(pending?.lastJournalError).toBe('');
+
+      expect(legacy?.journalStatus).toBe('ok');
+      expect(legacy?.lastJournalError).toBe('');
+    });
+  });
 });
