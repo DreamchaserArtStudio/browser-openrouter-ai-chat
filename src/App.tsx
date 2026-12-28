@@ -5934,9 +5934,15 @@ export default function App() {
     contextWindowSize === 0 ? messages.length : Math.min(messages.length, contextWindowSize);
   const activeCharHistory = getClampedCharacterHistory(activeChar?.history);
   const currentEffectiveJournal = getEffectiveStoryJournal(activeChar);
+  const hasLoadedActiveMessages =
+    activeChar?.id !== undefined &&
+    messages.length > 0 &&
+    messages.every((m) => m.characterId === activeChar.id);
   const activeChatMessageCount =
     activeChar?.id !== undefined
-      ? (charMessageCounts[activeChar.id] ?? messages.length)
+      ? hasLoadedActiveMessages
+        ? messages.length
+        : (charMessageCounts[activeChar.id] ?? messages.length)
       : 0;
   const effectiveJournalStatus = computeEffectiveJournalStatus({
     char: activeChar,
