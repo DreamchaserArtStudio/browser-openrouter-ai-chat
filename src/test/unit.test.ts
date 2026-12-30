@@ -190,7 +190,17 @@ describe('prompt ordering, session_id routing, and cache_control breakpoints', (
       samplePersona
     );
 
+    const expectedDirectives =
+      'Maintain strict continuity with the current location, posture, props, and state of dress from recent messages; do not contradict or reset them without an explicit in-scene action. Vary openings, imagery, and beats; avoid repeating phrasing, gestures, or conclusions from the last two turns unless required by the scene.';
+
     expect(parts).toHaveLength(3);
+    expect(parts[0].text.startsWith(expectedDirectives)).toBe(true);
+    expect(parts[0].text.indexOf(expectedDirectives)).toBeLessThan(
+      parts[0].text.indexOf('You are an immersive interactive story partner.')
+    );
+    expect(parts[0].text.indexOf(expectedDirectives)).toBeLessThan(
+      parts[0].text.indexOf('--- CHAT STYLE: DARK ---')
+    );
     expect(parts[0].text).toContain('--- CHAT STYLE: DARK ---');
     expect(parts[0].text).toContain('--- WORLD SETTING: VICTORIAN ---');
     expect(parts[0].cache_control).toEqual({ type: 'ephemeral' });
